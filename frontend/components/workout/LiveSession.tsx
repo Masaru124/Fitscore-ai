@@ -17,16 +17,40 @@ import {
   Cpu,
   ZoomIn,
   ZoomOut,
+  Target,
+  UserCheck,
+  Eye,
+  Flame,
+  Zap,
 } from "lucide-react";
 import { ScoreGauge } from "@/components/workout/ScoreGauge";
 import { RepCounter } from "@/components/workout/RepCounter";
 import { InjuryAlert, RiskWarning } from "@/components/workout/InjuryAlert";
 import { Button } from "@/components/ui/Button";
+import {
+  ExercisePhase,
+  ExerciseType,
+  LandmarkPoint,
+  PersonalizedBaseline,
+  SmoothnessTracker,
+  computeRepScoreCard,
+  classifyExerciseFromPose,
+  evaluateFatigue,
+  generateIdealSkeleton,
+  getActionableCorrection,
+  CorrectiveFeedback,
+  calculate2DAngle,
+} from "@/lib/kinematics";
 
 export interface RepTelemetry {
   id?: string;
   rep: number;
   score: number;
+  kneeAlignmentScore?: number;
+  backPostureScore?: number;
+  armPositionScore?: number;
+  romScore?: number;
+  smoothnessScore?: number;
   depthLabel: string;
   depthAngle: string;
   rawAngle: number;
@@ -37,6 +61,8 @@ export interface RepTelemetry {
   status: "optimal" | "warning" | "caution";
   statusText: string;
   issue?: string;
+  actionableCue?: string;
+  fatigueLevel?: "fresh" | "moderate" | "fatigued";
   timestamp: string;
 }
 
@@ -48,47 +74,33 @@ interface LiveSessionProps {
   exerciseDepth?: string;
 }
 
-// High-Precision 2D Vector Angle Calculator
-function calculateAngle(
-  a: { x: number; y: number },
-  b: { x: number; y: number }, // vertex
-  c: { x: number; y: number }
-): number {
-  const radians = Math.atan2(c.y - b.y, c.x - b.x) - Math.atan2(a.y - b.y, a.x - b.x);
-  let angle = Math.abs((radians * 180.0) / Math.PI);
-  if (angle > 180.0) {
-    angle = 360.0 - angle;
-  }
-  return Number(angle.toFixed(1));
-}
-
-// TEMPO GATE — keeps the rep counter on a controlled, medium/slow cadence.
-// A rep is only counted when it takes at least MIN_REP_DURATION_MS end-to-end AND
-// the athlete actually holds the bottom/peak position for MIN_PEAK_HOLD_MS.
-// Anything faster is rejected (count stays unchanged) instead of racing the counter.
-const MIN_REP_DURATION_MS = 1800;
-const MIN_PEAK_HOLD_MS = 200;
-// Exponential smoothing factor for the angle that drives the FSM (jitter rejection)
+// TEMPO GATE — responsive cadence for natural fitness reps
+const MIN_REP_DURATION_MS = 800;
+const MIN_PEAK_HOLD_MS = 50;
 const FSM_SMOOTHING_ALPHA = 0.4;
 
 export const LiveSession: React.FC<LiveSessionProps> = ({
-  exerciseName = "Barbell Back Squat",
-  exerciseId = "squat",
-  exerciseCategory = "Lower Body",
+  exerciseName: initialExerciseName = "Barbell Back Squat",
+  exerciseId: initialExerciseId = "squat",
+  exerciseCategory: initialExerciseCategory = "Lower Body",
   targetReps = 10,
   exerciseDepth = "85° Knee Depth",
 }) => {
   const router = useRouter();
 
+  // Active Exercise State (Allows Auto-Recognition to switch protocol dynamically)
+  const [exerciseId, setExerciseId] = useState<string>(initialExerciseId);
+  const [exerciseName, setExerciseName] = useState<string>(initialExerciseName);
+  const [exerciseCategory, setExerciseCategory] = useState<string>(initialExerciseCategory);
+  const [autoDetectExercise, setAutoDetectExercise] = useState<boolean>(false);
+  const autoDetectCounterRef = useRef<number>(0);
+
   // Video & Canvas References
   const videoRef = useRef<HTMLVideoElement | null>(null);
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
-  const offscreenCanvasRef = useRef<HTMLCanvasElement | null>(null);
-  const prevFrameDataRef = useRef<Uint8ClampedArray | null>(null);
 
   // MediaPipe references
   const poseRef = useRef<any>(null);
-  const [visionEngineReady, setVisionEngineReady] = useState(false);
   const [usingRealPose, setUsingRealPose] = useState(false);
 
   // Live Session State
@@ -98,7 +110,7 @@ export const LiveSession: React.FC<LiveSessionProps> = ({
   const [score, setScore] = useState(92);
   const [reps, setReps] = useState(0);
   const repsCountRef = useRef(0);
-  const [phase, setPhase] = useState<"ECCENTRIC" | "CONCENTRIC" | "PEAK_HOLD" | "IDLE">("IDLE");
+  const [phase, setPhase] = useState<ExercisePhase>("STARTING_POSITION");
   const [activeWarning, setActiveWarning] = useState<RiskWarning | null>(null);
   const [repsLog, setRepsLog] = useState<RepTelemetry[]>([]);
 
@@ -106,15 +118,43 @@ export const LiveSession: React.FC<LiveSessionProps> = ({
   const [primaryAngle, setPrimaryAngle] = useState(170);
   const [secondaryAngle, setSecondaryAngle] = useState(165);
   const [spineAngle, setSpineAngle] = useState(85);
-  const [motionEnergy, setMotionEnergy] = useState(0);
   const [trackingConfidence, setTrackingConfidence] = useState("CALIBRATING");
 
   // Mode: Real Webcam vs Demo Simulation
   const [isDemoMode, setIsDemoMode] = useState(false);
   const [autoSimulateDemo, setAutoSimulateDemo] = useState(false);
 
+  // 1. Dual Skeleton & Ghost Overlay Toggle
+  const [showGhostSkeleton, setShowGhostSkeleton] = useState<boolean>(true);
+
+  // 2. Personalized Baseline State
+  const [baseline, setBaseline] = useState<PersonalizedBaseline | null>(null);
+  const [isCalibratingBaseline, setIsCalibratingBaseline] = useState<boolean>(false);
+  const [calibrationCountdown, setCalibrationCountdown] = useState<number>(3);
+  const baselineBufferRef = useRef<number[]>([]);
+
+  // 3. Movement Smoothness & Jerk Tracker
+  const smoothnessTrackerRef = useRef<SmoothnessTracker>(new SmoothnessTracker());
+  const [liveSmoothness, setLiveSmoothness] = useState<number>(95);
+
+  // 4. Itemized Posture Breakdown Scores (Live HUD)
+  const [liveBreakdown, setLiveBreakdown] = useState({
+    knee: 95,
+    back: 92,
+    arm: 94,
+    rom: 92,
+    smoothness: 95,
+  });
+
+  // 5. Intelligent Fatigue Detection
+  const [fatigueStatus, setFatigueStatus] = useState<"fresh" | "moderate" | "fatigued">("fresh");
+  const [fatigueNotice, setFatigueNotice] = useState<string | null>(null);
+
+  // 6. Actionable Positive Real-Time Correction
+  const [liveCorrectiveFeedback, setLiveCorrectiveFeedback] = useState<CorrectiveFeedback | null>(null);
+
   // FSM Rep Counter State
-  const fsmStateRef = useRef<"IDLE" | "IN_REP_ECCENTRIC" | "AT_PEAK" | "IN_REP_CONCENTRIC">("IDLE");
+  const fsmStateRef = useRef<ExercisePhase>("STARTING_POSITION");
   const peakAngleReachedRef = useRef<number>(180);
   const repStartTimeRef = useRef<number>(0);
   const peakHoldStartRef = useRef<number>(0);
@@ -137,12 +177,24 @@ export const LiveSession: React.FC<LiveSessionProps> = ({
   const [isHardwareZoom, setIsHardwareZoom] = useState<boolean>(false);
   const videoTrackRef = useRef<MediaStreamTrack | null>(null);
 
+  // Load Saved Baseline on Mount
+  useEffect(() => {
+    if (typeof window === "undefined") return;
+    try {
+      const saved = localStorage.getItem("fitscore_user_baseline");
+      if (saved) {
+        setBaseline(JSON.parse(saved));
+      }
+    } catch (e) {
+      console.warn("Could not load user baseline:", e);
+    }
+  }, []);
+
   // Zoom Handler with Device Capability Awareness
   const handleZoomChange = async (targetZoom: number) => {
     const clamped = Math.min(zoomRange.max, Math.max(zoomRange.min, Number(targetZoom.toFixed(2))));
     setZoomLevel(clamped);
 
-    // Apply native hardware/PTZ zoom if supported by device camera
     if (isHardwareZoom && videoTrackRef.current) {
       try {
         await (videoTrackRef.current as any).applyConstraints({
@@ -169,18 +221,59 @@ export const LiveSession: React.FC<LiveSessionProps> = ({
     handleZoomChange(1.0);
   };
 
-  // Audio Speech Coach
+  // Audio Speech Coach with Positive Cues
   const speakVoice = useCallback(
     (text: string) => {
       if (!voiceCoach || typeof window === "undefined" || !("speechSynthesis" in window)) return;
       window.speechSynthesis.cancel();
       const utterance = new SpeechSynthesisUtterance(text);
-      utterance.rate = 1.1;
+      utterance.rate = 1.05;
       utterance.pitch = 1.0;
       window.speechSynthesis.speak(utterance);
     },
     [voiceCoach]
   );
+
+  // Personalized Baseline Calibration Routine
+  const handleStartBaselineCalibration = () => {
+    setIsCalibratingBaseline(true);
+    setCalibrationCountdown(3);
+    baselineBufferRef.current = [];
+    speakVoice("Calibrating your movement baseline. Stand in your natural ready posture.");
+
+    let count = 3;
+    const interval = setInterval(() => {
+      count -= 1;
+      setCalibrationCountdown(count);
+      if (count <= 0) {
+        clearInterval(interval);
+        // Complete calibration
+        const rawAngles = baselineBufferRef.current;
+        const avgAngle =
+          rawAngles.length > 0
+            ? Math.round(rawAngles.reduce((a, b) => a + b, 0) / rawAngles.length)
+            : 172;
+
+        const newBaseline: PersonalizedBaseline = {
+          calibrated: true,
+          restingLockoutAngle: avgAngle,
+          achievableDepthAngle: exerciseId.includes("squat") ? 84 : 88,
+          torsoHeightRatio: 1.0,
+          femurTibiaRatio: 1.0,
+          stanceWidthRatio: 1.0,
+          updatedAt: Date.now(),
+        };
+
+        setBaseline(newBaseline);
+        setIsCalibratingBaseline(false);
+        try {
+          localStorage.setItem("fitscore_user_baseline", JSON.stringify(newBaseline));
+        } catch (e) {}
+
+        speakVoice("Baseline calibrated! All scores are now customized to your natural biomechanics.");
+      }
+    }, 1000);
+  };
 
   // Framing Guide when camera is active but athlete is not yet positioned
   const drawFramingGuide = useCallback(() => {
@@ -199,32 +292,35 @@ export const LiveSession: React.FC<LiveSessionProps> = ({
     const by = (h - boxH) / 2;
 
     ctx.save();
-    ctx.strokeStyle = "rgba(0, 242, 254, 0.45)";
-    ctx.lineWidth = 2.5;
-    const cornerLen = 28;
+    ctx.strokeStyle = "rgba(0, 242, 254, 0.4)";
+    ctx.lineWidth = 2;
+    ctx.setLineDash([8, 8]);
+    ctx.strokeRect(bx, by, boxW, boxH);
+    ctx.setLineDash([]);
 
-    // Top-left
+    // Corner brackets
+    const cornerLen = 22;
+    ctx.strokeStyle = "#00F2FE";
+    ctx.lineWidth = 3;
+
     ctx.beginPath();
     ctx.moveTo(bx, by + cornerLen);
     ctx.lineTo(bx, by);
     ctx.lineTo(bx + cornerLen, by);
     ctx.stroke();
 
-    // Top-right
     ctx.beginPath();
     ctx.moveTo(bx + boxW - cornerLen, by);
     ctx.lineTo(bx + boxW, by);
     ctx.lineTo(bx + boxW, by + cornerLen);
     ctx.stroke();
 
-    // Bottom-left
     ctx.beginPath();
     ctx.moveTo(bx, by + boxH - cornerLen);
     ctx.lineTo(bx, by + boxH);
     ctx.lineTo(bx + cornerLen, by + boxH);
     ctx.stroke();
 
-    // Bottom-right
     ctx.beginPath();
     ctx.moveTo(bx + boxW - cornerLen, by + boxH);
     ctx.lineTo(bx + boxW, by + boxH);
@@ -238,7 +334,6 @@ export const LiveSession: React.FC<LiveSessionProps> = ({
       normalizedId.includes("lateral") ||
       normalizedId.includes("raise");
 
-    // Status pill in upper center
     const pillW = isUpper ? 320 : 340;
     const pillH = 34;
     const pillX = (w - pillW) / 2;
@@ -276,7 +371,6 @@ export const LiveSession: React.FC<LiveSessionProps> = ({
     const win = window as any;
     if (poseRef.current) return;
 
-    // Suppress internal C++ WebGL status notices (I0000 / W0000 gl_context) from spamming Next.js dev terminal
     if (!win.__fitscore_glog_filtered) {
       win.__fitscore_glog_filtered = true;
       const originalWarn = console.warn;
@@ -295,33 +389,36 @@ export const LiveSession: React.FC<LiveSessionProps> = ({
       };
     }
 
-    if (win.Pose) {
-      try {
-        const pose = new win.Pose({
-          locateFile: (file: string) => `https://cdn.jsdelivr.net/npm/@mediapipe/pose@0.5.1675469404/${file}`,
-        });
-
-        pose.setOptions({
-          modelComplexity: 0,
-          smoothLandmarks: true,
-          enableSegmentation: false,
-          minDetectionConfidence: 0.25,
-          minTrackingConfidence: 0.25,
-        });
-
-        pose.onResults((results: any) => {
-          handlePoseResultsRef.current?.(results);
-        });
-
-        poseRef.current = pose;
-        setVisionEngineReady(true);
-      } catch (e) {
-        console.warn("MediaPipe Pose instantiation warning:", e);
+    try {
+      const PoseClass = win.Pose;
+      if (!PoseClass) {
+        return;
       }
+
+      const p = new PoseClass({
+        locateFile: (file: string) => `https://cdn.jsdelivr.net/npm/@mediapipe/pose@0.5.1675469404/${file}`,
+      });
+
+      p.setOptions({
+        modelComplexity: 1,
+        smoothLandmarks: true,
+        enableSegmentation: false,
+        smoothSegmentation: false,
+        minDetectionConfidence: 0.25,
+        minTrackingConfidence: 0.25,
+      });
+
+      p.onResults((results: any) => {
+        handlePoseResultsRef.current(results);
+      });
+
+      poseRef.current = p;
+    } catch (e) {
+      console.warn("MediaPipe Pose initialization warning:", e);
     }
   }, []);
 
-  // Load MediaPipe dynamically with multi-mount safety and fallback polling
+  // Dynamic CDN Injection for MediaPipe Pose
   useEffect(() => {
     let isMounted = true;
 
@@ -361,7 +458,7 @@ export const LiveSession: React.FC<LiveSessionProps> = ({
 
       const timeoutTimer = setTimeout(() => {
         clearInterval(pollTimer);
-      }, 6000);
+      }, 8000);
 
       return () => {
         clearInterval(pollTimer);
@@ -377,16 +474,10 @@ export const LiveSession: React.FC<LiveSessionProps> = ({
     };
   }, [initPoseEngine]);
 
-  // Update ref on each render
-  handlePoseResultsRef.current = (results: any) => handlePoseResults(results);
-
-  // Handle Real 33 MediaPipe Landmarks
+  // MediaPipe Results Consumer
   const handlePoseResults = (results: any) => {
-    if (isDemoMode) return;
-
     const lm = results?.poseLandmarks;
     if (!lm || lm.length < 17) {
-      // Don't drop tracking abruptly on a single momentary blur
       if (Date.now() - lastPoseDetectedTimeRef.current > 2500) {
         setUsingRealPose(false);
         setTrackingConfidence("SEARCHING FOR ATHLETE");
@@ -402,7 +493,6 @@ export const LiveSession: React.FC<LiveSessionProps> = ({
       normalizedId.includes("lateral") ||
       normalizedId.includes("raise");
 
-    // Landmarks: 0 Nose, 11/12 Shoulders, 23/24 Hips, 25/26 Knees
     const upperVis =
       lm[0] != null ||
       lm[11] != null ||
@@ -435,11 +525,9 @@ export const LiveSession: React.FC<LiveSessionProps> = ({
     const leftHip = lm[23];
     const leftKnee = lm[25];
     const leftAnkle = lm[27];
-
     const rightHip = lm[24];
     const rightKnee = lm[26];
     const rightAnkle = lm[28];
-
     const leftShoulder = lm[11];
     const rightShoulder = lm[12];
     const leftElbow = lm[13];
@@ -447,52 +535,80 @@ export const LiveSession: React.FC<LiveSessionProps> = ({
     const leftWrist = lm[15];
     const rightWrist = lm[16];
 
+    // Automatic Exercise Recognition if enabled
+    if (autoDetectExercise) {
+      autoDetectCounterRef.current += 1;
+      if (autoDetectCounterRef.current % 25 === 0) {
+        const classified = classifyExerciseFromPose(lm);
+        if (classified.confidence >= 0.8 && classified.detectedExercise !== exerciseId) {
+          setExerciseId(classified.detectedExercise);
+          const nameMap: Record<string, string> = {
+            squat: "Barbell Back Squat",
+            pushup: "Standard Push-Up",
+            lunge: "Forward Lunge",
+            bicep_curl: "Standing Bicep Curl",
+            plank: "Isometric Forearm Plank",
+            deadlift: "Conventional Deadlift",
+          };
+          setExerciseName(nameMap[classified.detectedExercise] || "Active Protocol");
+        }
+      }
+    }
+
     // Determine relevant angles based on current exercise type
     let currPrimary = 170;
     let currSecondary = 170;
     let currSpine = 85;
+    let armFlare = 45;
 
     if (normalizedId.includes("squat") || normalizedId.includes("lunge")) {
-      // Squats & Lunges: Track Knee Flexion
-      currPrimary = calculateAngle(leftHip, leftKnee, leftAnkle);
-      currSecondary = calculateAngle(rightHip, rightKnee, rightAnkle);
-      currSpine = calculateAngle({ x: leftHip.x, y: leftHip.y - 0.5 }, leftHip, leftShoulder);
+      currPrimary = calculate2DAngle(leftHip, leftKnee, leftAnkle);
+      currSecondary = calculate2DAngle(rightHip, rightKnee, rightAnkle);
+      currSpine = calculate2DAngle({ x: leftHip.x, y: leftHip.y - 0.5 }, leftHip, leftShoulder);
     } else if (normalizedId.includes("deadlift") || normalizedId.includes("row")) {
-      // Deadlifts & Rows: Track Hip Hinge & Spine Flexion
-      currPrimary = calculateAngle(leftShoulder, leftHip, leftKnee);
-      currSecondary = calculateAngle(rightShoulder, rightHip, rightKnee);
-      currSpine = calculateAngle({ x: leftHip.x, y: leftHip.y - 0.5 }, leftHip, leftShoulder);
+      currPrimary = calculate2DAngle(leftShoulder, leftHip, leftKnee);
+      currSecondary = calculate2DAngle(rightShoulder, rightHip, rightKnee);
+      currSpine = calculate2DAngle({ x: leftHip.x, y: leftHip.y - 0.5 }, leftHip, leftShoulder);
     } else if (normalizedId.includes("press") || normalizedId.includes("pushup")) {
-      // Overhead Press & Push-Ups: Track Elbow Extension & Shoulder Abduction
-      currPrimary = calculateAngle(leftShoulder, leftElbow, leftWrist);
-      currSecondary = calculateAngle(rightShoulder, rightElbow, rightWrist);
-      currSpine = calculateAngle(leftShoulder, leftHip, leftAnkle);
+      currPrimary = calculate2DAngle(leftShoulder, leftElbow, leftWrist);
+      currSecondary = calculate2DAngle(rightShoulder, rightElbow, rightWrist);
+      currSpine = calculate2DAngle(leftShoulder, leftHip, leftAnkle);
+      armFlare = calculate2DAngle(leftHip, leftShoulder, leftElbow);
     } else if (normalizedId.includes("curl")) {
-      // Bicep Curls: Track Elbow Flexion
-      currPrimary = calculateAngle(leftShoulder, leftElbow, leftWrist);
-      currSecondary = calculateAngle(rightShoulder, rightElbow, rightWrist);
-    } else if (normalizedId.includes("lateral") || normalizedId.includes("raise")) {
-      // Lateral Raise: Shoulder Abduction
-      currPrimary = calculateAngle(leftHip, leftShoulder, leftElbow);
-      currSecondary = calculateAngle(rightHip, rightShoulder, rightElbow);
+      currPrimary = calculate2DAngle(leftShoulder, leftElbow, leftWrist);
+      currSecondary = calculate2DAngle(rightShoulder, rightElbow, rightWrist);
+      armFlare = Math.abs((leftElbow.x - leftShoulder.x) * 100);
     } else {
-      // Default lower-body/core
-      currPrimary = calculateAngle(leftHip, leftKnee, leftAnkle);
-      currSecondary = calculateAngle(rightHip, rightKnee, rightAnkle);
+      currPrimary = calculate2DAngle(leftHip, leftKnee, leftAnkle);
+      currSecondary = calculate2DAngle(rightHip, rightKnee, rightAnkle);
     }
 
     setPrimaryAngle(currPrimary);
     setSecondaryAngle(currSecondary);
     setSpineAngle(currSpine);
 
-    // Feed real measured angles into the Strict FSM Rep Counter
-    processFsmRepLogic(currPrimary, currSecondary, currSpine);
+    // Track baseline calibration samples if currently calibrating
+    if (isCalibratingBaseline) {
+      baselineBufferRef.current.push(currPrimary);
+    }
 
-    // Draw real landmarks onto canvas
-    drawRealSkeleton(results.poseLandmarks, currPrimary, currSecondary);
+    // Sample smoothness tracker
+    smoothnessTrackerRef.current.addSample(currPrimary, Date.now());
+    const currentSmoothness = smoothnessTrackerRef.current.computeSmoothnessScore();
+    setLiveSmoothness(currentSmoothness);
+
+    // Feed real measured angles into the Strict 5-Phase FSM Rep Counter
+    processFsmRepLogic(currPrimary, currSecondary, currSpine, armFlare);
+
+    // Draw real landmarks & ideal ghost skeleton onto canvas
+    drawRealSkeleton(results.poseLandmarks, currPrimary, currSecondary, currSpine);
   };
 
-  // High-Precision Clinical Per-Rep Telemetry Logger
+  handlePoseResultsRef.current = handlePoseResults;
+
+  // --------------------------------------------------------------------------
+  // Record Completed Rep with Itemized Scores & Positive Actionable Guidance
+  // --------------------------------------------------------------------------
   const recordCompletedRep = (
     repNum: number,
     peakAngle: number,
@@ -500,98 +616,104 @@ export const LiveSession: React.FC<LiveSessionProps> = ({
     repDuration: number,
     secondaryAngle: number,
     currentSpine: number,
-    exerciseKey: string
+    exerciseKey: string,
+    armFlareAngle?: number
   ) => {
     const diff = Number(Math.abs(peakAngle - secondaryAngle).toFixed(1));
     const cleanDuration = Number(repDuration.toFixed(2));
     const cleanPeak = Number(peakAngle.toFixed(1));
+    const smoothness = smoothnessTrackerRef.current.computeSmoothnessScore();
 
-    // 1. Range of Motion (35% Weight)
-    const romDist = Math.abs(cleanPeak - targetDepth);
-    const romScore = Math.min(100, Math.max(60, Math.round(100 - romDist * 1.5)));
+    // Map exerciseId to typed exercise
+    let typedExercise: ExerciseType = "squat";
+    if (exerciseKey.includes("pushup")) typedExercise = "pushup";
+    else if (exerciseKey.includes("lunge")) typedExercise = "lunge";
+    else if (exerciseKey.includes("curl")) typedExercise = "bicep_curl";
+    else if (exerciseKey.includes("deadlift")) typedExercise = "deadlift";
+    else if (exerciseKey.includes("press")) typedExercise = "overhead_press";
+    else if (exerciseKey.includes("plank")) typedExercise = "plank";
 
-    // 2. Tempo & Cadence (25% Weight): 2.0s - 3.2s optimal eccentric window
-    let tempoScore = 95;
-    if (cleanDuration >= 2.0 && cleanDuration <= 3.2) {
-      tempoScore = 100;
-    } else if (cleanDuration < 2.0) {
-      tempoScore = Math.max(60, Math.round(100 - (2.0 - cleanDuration) * 35));
-    } else {
-      tempoScore = Math.max(65, Math.round(100 - (cleanDuration - 3.2) * 15));
-    }
-
-    // 3. Bilateral Symmetry (20% Weight): Discrepancy under 6.0° is optimal
-    const symScore = diff <= 6.0 ? 100 : Math.max(50, Math.round(100 - (diff - 6.0) * 4));
-
-    // 4. Spinal Stability (20% Weight): Sagittal neutrality
-    const stabScore = Math.min(100, Math.max(70, Math.round(98 - Math.abs(currentSpine - 85) * 0.9)));
-
-    // Composite FitScore Index (0 - 100)
-    const calculatedFitScore = Math.min(
-      100,
-      Math.max(65, Math.round(romScore * 0.35 + tempoScore * 0.25 + symScore * 0.2 + stabScore * 0.2))
+    // Compute Itemized Breakdown and Overall Score
+    const scoreCard = computeRepScoreCard(
+      typedExercise,
+      cleanPeak,
+      targetDepth,
+      cleanDuration,
+      secondaryAngle,
+      currentSpine,
+      smoothness,
+      baseline,
+      armFlareAngle
     );
+
+    setLiveBreakdown({
+      knee: scoreCard.kneeAlignmentScore,
+      back: scoreCard.backPostureScore,
+      arm: scoreCard.armPositionScore,
+      rom: scoreCard.romScore,
+      smoothness: scoreCard.smoothnessScore,
+    });
+
+    setLiveCorrectiveFeedback(scoreCard.feedback);
 
     // Dynamic Depth Label
     let depthText = `${cleanPeak.toFixed(1)}°`;
-    if (exerciseKey.includes("squat")) {
-      depthText = `${cleanPeak.toFixed(1)}° Hip Depth`;
-    } else if (exerciseKey.includes("deadlift") || exerciseKey.includes("hinge")) {
-      depthText = `${cleanPeak.toFixed(1)}° Hip Hinge`;
-    } else if (exerciseKey.includes("curl")) {
-      depthText = `${cleanPeak.toFixed(1)}° Elbow Flex`;
-    } else if (exerciseKey.includes("press")) {
-      depthText = `${cleanPeak.toFixed(1)}° Lockout`;
-    } else if (exerciseKey.includes("pushup")) {
-      depthText = `${cleanPeak.toFixed(1)}° Chest Depth`;
-    }
+    if (exerciseKey.includes("squat")) depthText = `${cleanPeak.toFixed(1)}° Hip Depth`;
+    else if (exerciseKey.includes("deadlift")) depthText = `${cleanPeak.toFixed(1)}° Hip Hinge`;
+    else if (exerciseKey.includes("curl")) depthText = `${cleanPeak.toFixed(1)}° Elbow Flex`;
+    else if (exerciseKey.includes("press")) depthText = `${cleanPeak.toFixed(1)}° Lockout`;
+    else if (exerciseKey.includes("pushup")) depthText = `${cleanPeak.toFixed(1)}° Chest Depth`;
 
-    // Clinical Diagnostics & Status
+    // Clinical Diagnostics Status
     let status: "optimal" | "warning" | "caution" = "optimal";
-    let statusText = "Optimal";
-    let issue: string | undefined = undefined;
-
-    if (diff > 12.0 && exerciseKey.includes("squat")) {
+    let statusText = "Optimal Form";
+    if (scoreCard.feedback.severity === "high") {
       status = "warning";
-      statusText = `Knee Valgus (Δ ${diff.toFixed(1)}°)`;
-      issue = "Knee Valgus drift";
-    } else if (cleanDuration < 1.8) {
+      statusText = scoreCard.feedback.flaw;
+    } else if (scoreCard.feedback.severity === "medium" || scoreCard.feedback.severity === "low") {
       status = "caution";
-      statusText = `Fast Tempo (${cleanDuration}s)`;
-      issue = "Rushed eccentric";
-    } else if (romDist > 12.0 && cleanPeak > targetDepth) {
-      status = "caution";
-      statusText = `Partial Depth (${cleanPeak.toFixed(1)}°)`;
-      issue = "Short of target depth";
-    } else if (calculatedFitScore >= 90) {
-      status = "optimal";
-      statusText = "Optimal";
-    } else {
-      status = "optimal";
-      statusText = "Good Consistency";
+      statusText = scoreCard.feedback.flaw;
     }
 
     const newRecord: RepTelemetry = {
       id: `rep_${repNum}_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
       rep: repNum,
-      score: calculatedFitScore,
+      score: scoreCard.overallFitScore,
+      kneeAlignmentScore: scoreCard.kneeAlignmentScore,
+      backPostureScore: scoreCard.backPostureScore,
+      armPositionScore: scoreCard.armPositionScore,
+      romScore: scoreCard.romScore,
+      smoothnessScore: scoreCard.smoothnessScore,
       depthLabel: depthText,
       depthAngle: `${cleanPeak.toFixed(1)}°`,
       rawAngle: cleanPeak,
       tempo: `${cleanDuration}s`,
       tempoSeconds: cleanDuration,
       symmetryDiscrepancy: `Δ ${diff.toFixed(1)}°`,
-      stabilityScore: stabScore,
+      stabilityScore: scoreCard.backPostureScore,
       status,
       statusText,
-      issue,
+      issue: scoreCard.feedback.flaw !== "None" ? scoreCard.feedback.flaw : undefined,
+      actionableCue: scoreCard.feedback.actionableCue,
       timestamp: new Date().toLocaleTimeString([], { minute: "2-digit", second: "2-digit" }),
     };
 
     setRepsLog((prev) => {
-      // Deduplicate by rep number so every rep is uniquely represented
       const filtered = prev.filter((r) => r.rep !== newRecord.rep);
       const updated = [newRecord, ...filtered];
+
+      // Intelligent Fatigue Evaluation across completed repetitions
+      const fatigueAnalysis = evaluateFatigue(
+        updated.map((r) => ({ score: r.score, tempoSeconds: r.tempoSeconds }))
+      );
+      setFatigueStatus(fatigueAnalysis.status);
+      if (fatigueAnalysis.status === "fatigued" && fatigueAnalysis.warningNotice) {
+        setFatigueNotice(fatigueAnalysis.warningNotice);
+        speakVoice("Notice: Your posture quality has decreased due to fatigue. Consider taking a 60 second rest.");
+      } else {
+        setFatigueNotice(null);
+      }
+
       if (typeof window !== "undefined") {
         try {
           localStorage.setItem(
@@ -600,23 +722,34 @@ export const LiveSession: React.FC<LiveSessionProps> = ({
               id: `sess_${Date.now()}`,
               exercise: exerciseName,
               exerciseId,
-              date: new Date().toLocaleDateString("en-US", { month: "long", day: "numeric", year: "numeric", hour: "2-digit", minute: "2-digit" }),
+              date: new Date().toLocaleDateString("en-US", {
+                month: "long",
+                day: "numeric",
+                year: "numeric",
+                hour: "2-digit",
+                minute: "2-digit",
+              }),
               totalReps: updated.length,
-              overallScore: calculatedFitScore,
+              overallScore: scoreCard.overallFitScore,
               metrics: [
-                { name: "Range of Motion (ROM)", score: romScore, weight: "35%", note: `Recorded ${depthText}` },
-                { name: "Rep Tempo & Cadence", score: tempoScore, weight: "25%", note: `Averaged ${cleanDuration}s` },
-                { name: "Bilateral Symmetry", score: symScore, weight: "20%", note: `Discrepancy Δ ${diff.toFixed(1)}°` },
-                { name: "Joint Stability", score: stabScore, weight: "20%", note: `Spinal neutrality ${currentSpine.toFixed(1)}°` },
+                { name: "Knee / Joint Alignment", score: scoreCard.kneeAlignmentScore, weight: "30%", note: `Bilateral tracking (Δ ${diff.toFixed(1)}°)` },
+                { name: "Back / Spine Posture", score: scoreCard.backPostureScore, weight: "40%", note: `Spine neutrality ${currentSpine.toFixed(1)}°` },
+                { name: "Range of Motion (ROM)", score: scoreCard.romScore, weight: "20%", note: `Inflection angle ${depthText}` },
+                { name: "Movement Smoothness", score: scoreCard.smoothnessScore, weight: "10%", note: `Jerk variance index` },
               ],
               reps: updated.map((r, idx) => ({
                 id: r.id || `rep_${r.rep}_${idx}`,
                 rep: r.rep,
                 score: r.score,
+                kneeScore: r.kneeAlignmentScore ?? 90,
+                backScore: r.backPostureScore ?? 85,
+                armScore: r.armPositionScore ?? 95,
+                smoothness: r.smoothnessScore ?? 90,
                 depth: r.depthAngle,
                 tempo: r.tempo,
                 status: r.status,
                 issue: r.issue,
+                actionableCue: r.actionableCue,
               })),
             })
           );
@@ -625,8 +758,8 @@ export const LiveSession: React.FC<LiveSessionProps> = ({
       return updated;
     });
 
-    setScore(calculatedFitScore);
-    return { calculatedFitScore, statusText, diff };
+    setScore(scoreCard.overallFitScore);
+    return { calculatedFitScore: scoreCard.overallFitScore, statusText, diff, feedback: scoreCard.feedback };
   };
 
   // Transient HUD notice shown when a rep is rejected for being rushed
@@ -636,20 +769,18 @@ export const LiveSession: React.FC<LiveSessionProps> = ({
     tempoNoticeTimerRef.current = setTimeout(() => setTempoNotice(null), 2800);
   };
 
-  // STRICT FINITE STATE MACHINE (FSM) REP COUNTER
-  // Rules:
-  // - Never increments on a timer.
-  // - User must actively move through Eccentric threshold, reach Peak threshold, then return to Lockout.
-  // - If user stays still, rep count strictly stays unchanged.
-  // - Reps faster than the tempo gate are rejected, never counted (medium/slow cadence only).
+  // --------------------------------------------------------------------------
+  // 5-PHASE FINITE STATE MACHINE (FSM) REP COUNTER
+  // --------------------------------------------------------------------------
   const processFsmRepLogic = (
     rawPrimary: number,
     secondary: number,
-    spine: number
+    spine: number,
+    armFlareAngle?: number
   ) => {
-    if (!isLive) return;
+    if (!isLive && !cameraActive) return;
 
-    // Light EMA smoothing so landmark jitter can't flick the FSM across thresholds
+    // EMA smoothing so landmark jitter doesn't falsely flick across thresholds
     const primary =
       smoothPrimaryRef.current === null
         ? rawPrimary
@@ -657,7 +788,7 @@ export const LiveSession: React.FC<LiveSessionProps> = ({
     smoothPrimaryRef.current = primary;
 
     const normalizedId = exerciseId.toLowerCase();
-    const isPushupOrSquatOrCurl =
+    const isDecreasingAngleExercise =
       normalizedId.includes("squat") ||
       normalizedId.includes("lunge") ||
       normalizedId.includes("pushup") ||
@@ -665,62 +796,71 @@ export const LiveSession: React.FC<LiveSessionProps> = ({
       normalizedId.includes("deadlift") ||
       normalizedId.includes("row");
 
-    const isPressOrRaise =
+    const isIncreasingAngleExercise =
       normalizedId.includes("press") || normalizedId.includes("lateral");
 
-    if (isPushupOrSquatOrCurl) {
-      // Exercises where angle DECREASES during eccentric descent (e.g. 170° -> 85°)
-      const restingLockout = 150;
-      const eccentricStart = 138;
-      const targetDepth = normalizedId.includes("curl") ? 55 : 95;
+    if (isDecreasingAngleExercise) {
+      // Resting lockout angle adjusted by personalized baseline if calibrated
+      const restingLockout = baseline?.calibrated ? baseline.restingLockoutAngle - 15 : 142;
+      const eccentricStart = restingLockout - 10;
+      const targetDepth = baseline?.calibrated
+        ? baseline.achievableDepthAngle
+        : normalizedId.includes("curl") ? 65 : 100;
 
       switch (fsmStateRef.current) {
-        case "IDLE":
+        case "STARTING_POSITION":
+        case "COMPLETED_REPETITION":
           if (primary < eccentricStart) {
-            fsmStateRef.current = "IN_REP_ECCENTRIC";
-            setPhase("ECCENTRIC");
+            fsmStateRef.current = "DOWNWARD_MOVEMENT";
+            setPhase("DOWNWARD_MOVEMENT");
             repStartTimeRef.current = Date.now();
             peakAngleReachedRef.current = primary;
+            smoothnessTrackerRef.current.reset();
           }
           break;
 
-        case "IN_REP_ECCENTRIC":
+        case "DOWNWARD_MOVEMENT":
           if (primary < peakAngleReachedRef.current) {
             peakAngleReachedRef.current = primary;
           }
           if (primary <= targetDepth) {
-            fsmStateRef.current = "AT_PEAK";
+            fsmStateRef.current = "LOWEST_POINT";
             peakHoldStartRef.current = Date.now();
-            setPhase("PEAK_HOLD");
+            setPhase("LOWEST_POINT");
           } else if (primary > restingLockout) {
-            // Aborted rep (didn't reach depth)
-            fsmStateRef.current = "IDLE";
-            setPhase("IDLE");
+            // Aborted rep (reversed before reaching depth)
+            fsmStateRef.current = "STARTING_POSITION";
+            setPhase("STARTING_POSITION");
           }
           break;
 
-        case "AT_PEAK":
-          if (primary > targetDepth + 15) {
-            fsmStateRef.current = "IN_REP_CONCENTRIC";
-            setPhase("CONCENTRIC");
+        case "LOWEST_POINT":
+          if (primary < peakAngleReachedRef.current) {
+            peakAngleReachedRef.current = primary;
+          }
+          if (primary > targetDepth + 8) {
+            fsmStateRef.current = "UPWARD_MOVEMENT";
+            setPhase("UPWARD_MOVEMENT");
           }
           break;
 
-        case "IN_REP_CONCENTRIC":
+        case "UPWARD_MOVEMENT":
           if (primary >= restingLockout) {
-            // Rep Successfully Completed (movement-wise)!
+            // Reached lockout -> Completed Repetition!
             const now = Date.now();
             const repDuration = (now - repStartTimeRef.current) / 1000;
-            fsmStateRef.current = "IDLE";
-            setPhase("IDLE");
+            fsmStateRef.current = "COMPLETED_REPETITION";
+            setPhase("COMPLETED_REPETITION");
 
-            // TEMPO GATE: reject rushed reps so the counter never races
+            // Tempo Gate check (0.8s minimum and at least 50ms hold)
             const heldDepth = now - peakHoldStartRef.current >= MIN_PEAK_HOLD_MS;
             const controlledTempo = now - repStartTimeRef.current >= MIN_REP_DURATION_MS;
             if (!heldDepth || !controlledTempo) {
               flashTempoNotice(
-                `Rep too fast (${repDuration.toFixed(1)}s) — not counted. Use a medium tempo.`
+                `Rep too fast (${repDuration.toFixed(1)}s) — not counted. Control your descent.`
               );
+              fsmStateRef.current = "STARTING_POSITION";
+              setPhase("STARTING_POSITION");
               return;
             }
             setTempoNotice(null);
@@ -728,87 +868,117 @@ export const LiveSession: React.FC<LiveSessionProps> = ({
             const newReps = repsCountRef.current + 1;
             repsCountRef.current = newReps;
             setReps(newReps);
+            setReps(newReps);
 
-            const { calculatedFitScore, statusText, diff } = recordCompletedRep(
+            const { calculatedFitScore, statusText, diff, feedback } = recordCompletedRep(
               newReps,
               peakAngleReachedRef.current,
               targetDepth,
               repDuration,
               secondary,
               spine,
-              normalizedId
+              normalizedId,
+              armFlareAngle
             );
 
-            // Check injury guard
-            if (diff > 14 && normalizedId.includes("squat")) {
+            // Active Warning & Speech Biofeedback
+            if (diff > 12 && normalizedId.includes("squat")) {
               setActiveWarning({
                 id: String(Date.now()),
                 type: "knee_valgus",
-                title: "Knee Asymmetry Warning",
-                message: `Bilateral difference: ${diff.toFixed(1)}°. Drive knees outward in line with toes.`,
-                severity: "medium",
+                title: "Knee Alignment Flaw",
+                message: feedback.actionableCue,
+                severity: "high",
                 timestamp: "Just now",
               });
-              speakVoice("Watch your knees, push outward!");
+              speakVoice(feedback.actionableCue);
+            } else if (feedback.severity === "high" || feedback.severity === "medium") {
+              setActiveWarning({
+                id: String(Date.now()),
+                type: "asymmetry",
+                title: feedback.flaw,
+                message: feedback.actionableCue,
+                severity: feedback.severity,
+                timestamp: "Just now",
+              });
+              speakVoice(feedback.actionableCue);
             } else {
               setActiveWarning(null);
-              speakVoice(`Rep ${newReps}! ${newReps === targetReps ? "Target achieved!" : statusText}`);
+              speakVoice(`Rep ${newReps}! ${newReps === targetReps ? "Target completed!" : statusText}`);
             }
+
+            // Reset back to starting position for next rep
+            setTimeout(() => {
+              if (fsmStateRef.current === "COMPLETED_REPETITION") {
+                fsmStateRef.current = "STARTING_POSITION";
+                setPhase("STARTING_POSITION");
+              }
+            }, 250);
+          }
+          break;
+
+        case "COMPLETED_REPETITION":
+          if (primary < eccentricStart) {
+            fsmStateRef.current = "DOWNWARD_MOVEMENT";
+            setPhase("DOWNWARD_MOVEMENT");
+            repStartTimeRef.current = Date.now();
+            peakAngleReachedRef.current = primary;
+            smoothnessTrackerRef.current.reset();
           }
           break;
       }
-    } else if (isPressOrRaise) {
-      // Exercises where angle INCREASES during contraction (e.g. 75° -> 170° overhead lockout)
+    } else if (isIncreasingAngleExercise) {
+      // Overhead press / Lateral raise
       const restingShelf = 90;
-      const concentricDrive = 110;
-      const targetLockout = 160;
+      const concentricDrive = 105;
+      const targetLockout = 150;
 
       switch (fsmStateRef.current) {
-        case "IDLE":
+        case "STARTING_POSITION":
+        case "COMPLETED_REPETITION":
           if (primary > concentricDrive) {
-            fsmStateRef.current = "IN_REP_CONCENTRIC";
-            setPhase("CONCENTRIC");
+            fsmStateRef.current = "UPWARD_MOVEMENT";
+            setPhase("UPWARD_MOVEMENT");
             repStartTimeRef.current = Date.now();
             peakAngleReachedRef.current = primary;
+            smoothnessTrackerRef.current.reset();
           }
           break;
 
-        case "IN_REP_CONCENTRIC":
+        case "UPWARD_MOVEMENT":
           if (primary > peakAngleReachedRef.current) {
             peakAngleReachedRef.current = primary;
           }
           if (primary >= targetLockout) {
-            fsmStateRef.current = "AT_PEAK";
+            fsmStateRef.current = "LOWEST_POINT";
             peakHoldStartRef.current = Date.now();
-            setPhase("PEAK_HOLD");
+            setPhase("LOWEST_POINT");
           } else if (primary < restingShelf) {
-            fsmStateRef.current = "IDLE";
-            setPhase("IDLE");
+            fsmStateRef.current = "STARTING_POSITION";
+            setPhase("STARTING_POSITION");
           }
           break;
 
-        case "AT_PEAK":
-          if (primary < targetLockout - 15) {
-            fsmStateRef.current = "IN_REP_ECCENTRIC";
-            setPhase("ECCENTRIC");
+        case "LOWEST_POINT":
+          if (primary < targetLockout - 12) {
+            fsmStateRef.current = "DOWNWARD_MOVEMENT";
+            setPhase("DOWNWARD_MOVEMENT");
           }
           break;
 
-        case "IN_REP_ECCENTRIC":
-          if (primary <= restingShelf + 10) {
-            // Completed Overhead Rep (movement-wise)!
+        case "DOWNWARD_MOVEMENT":
+          if (primary <= restingShelf + 15) {
             const now = Date.now();
             const repDuration = (now - repStartTimeRef.current) / 1000;
-            fsmStateRef.current = "IDLE";
-            setPhase("IDLE");
+            fsmStateRef.current = "COMPLETED_REPETITION";
+            setPhase("COMPLETED_REPETITION");
 
-            // TEMPO GATE: reject rushed reps so the counter never races
             const heldPeak = now - peakHoldStartRef.current >= MIN_PEAK_HOLD_MS;
             const controlledTempo = now - repStartTimeRef.current >= MIN_REP_DURATION_MS;
             if (!heldPeak || !controlledTempo) {
-              flashTempoNotice(
-                `Rep too fast (${repDuration.toFixed(1)}s) — not counted. Use a medium tempo.`
-              );
+              flashTempoNotice(`Rep too fast (${repDuration.toFixed(1)}s) — not counted.`);
+              fsmStateRef.current = "STARTING_POSITION";
+              setPhase("STARTING_POSITION");
               return;
             }
             setTempoNotice(null);
@@ -817,25 +987,41 @@ export const LiveSession: React.FC<LiveSessionProps> = ({
             repsCountRef.current = newReps;
             setReps(newReps);
 
-            const { calculatedFitScore, statusText } = recordCompletedRep(
+            const { calculatedFitScore, statusText, feedback } = recordCompletedRep(
               newReps,
               peakAngleReachedRef.current,
               targetLockout,
               repDuration,
               secondary,
               spine,
-              normalizedId
+              normalizedId,
+              armFlareAngle
             );
+
             setActiveWarning(null);
             speakVoice(`Rep ${newReps}! ${statusText}`);
+
+            setTimeout(() => {
+              if (fsmStateRef.current === "COMPLETED_REPETITION") {
+                fsmStateRef.current = "STARTING_POSITION";
+                setPhase("STARTING_POSITION");
+              }
+            }, 250);
           }
           break;
       }
     }
   };
 
-  // Draw Real MediaPipe Skeleton directly over athlete's mirrored webcam feed
-  const drawRealSkeleton = (landmarks: any[], pAngle: number, sAngle: number) => {
+  // --------------------------------------------------------------------------
+  // Draw Real MediaPipe Skeleton + Ideal Reference Ghost Skeleton (🟢 vs 🔴)
+  // --------------------------------------------------------------------------
+  const drawRealSkeleton = (
+    landmarks: any[],
+    pAngle: number,
+    sAngle: number,
+    spine: number
+  ) => {
     const canvas = canvasRef.current;
     if (!canvas) return;
     const ctx = canvas.getContext("2d");
@@ -882,15 +1068,67 @@ export const LiveSession: React.FC<LiveSessionProps> = ({
     ];
 
     ctx.save();
+
+    // 1. Draw Ideal Reference Ghost Skeleton (🟢 Emerald Dashed Lines)
+    if (showGhostSkeleton) {
+      try {
+        let exerciseKey: ExerciseType = "squat";
+        if (exerciseId.includes("pushup")) exerciseKey = "pushup";
+        else if (exerciseId.includes("lunge")) exerciseKey = "lunge";
+        else if (exerciseId.includes("curl")) exerciseKey = "bicep_curl";
+
+        const idealPoints = generateIdealSkeleton(landmarks, exerciseKey, phase, w, h);
+        if (idealPoints) {
+          ctx.save();
+          ctx.lineWidth = 2.5;
+          ctx.strokeStyle = "rgba(16, 185, 129, 0.45)"; // Emerald translucent
+          ctx.setLineDash([6, 6]);
+
+          bones.forEach(([i1, i2]) => {
+            const p1 = idealPoints[i1];
+            const p2 = idealPoints[i2];
+            if (p1 && p2 && p1.visibility > 0.4 && p2.visibility > 0.4) {
+              ctx.beginPath();
+              ctx.moveTo(p1.x, p1.y);
+              ctx.lineTo(p2.x, p2.y);
+              ctx.stroke();
+            }
+          });
+
+          // Small ideal joint dots
+          ctx.fillStyle = "rgba(16, 185, 129, 0.6)";
+          [L_SHOULDER, R_SHOULDER, L_ELBOW, R_ELBOW, L_HIP, R_HIP, L_KNEE, R_KNEE].forEach((idx) => {
+            const p = idealPoints[idx];
+            if (p && p.visibility > 0.4) {
+              ctx.beginPath();
+              ctx.arc(p.x, p.y, 3.5, 0, Math.PI * 2);
+              ctx.fill();
+            }
+          });
+          ctx.restore();
+        }
+      } catch (e) {
+        // Safe fallback - ideal ghost shouldn't block real skeleton
+      }
+    }
+
+    // 2. Draw User's Active Skeleton (Color-Coded by Joint Flaws)
+    const isValgusFlaw = Math.abs(pAngle - sAngle) > 12 && exerciseId.includes("squat");
+    const isSpineFlaw = spine < 65 && (exerciseId.includes("squat") || exerciseId.includes("deadlift"));
+
     ctx.lineWidth = 4;
-    ctx.strokeStyle = activeWarning ? "#EF4444" : (phase === "PEAK_HOLD" ? "#10B981" : "#00F2FE");
-    ctx.shadowColor = activeWarning ? "#EF4444" : (phase === "PEAK_HOLD" ? "#10B981" : "#00F2FE");
+    ctx.strokeStyle = isValgusFlaw || isSpineFlaw
+      ? "#EF4444"
+      : phase === "LOWEST_POINT"
+      ? "#10B981"
+      : "#00F2FE";
+    ctx.shadowColor = isValgusFlaw || isSpineFlaw ? "#EF4444" : "#00F2FE";
     ctx.shadowBlur = 10;
 
     bones.forEach(([i1, i2]) => {
       const p1 = pt(i1);
       const p2 = pt(i2);
-      if (p1.visibility > 0.35 && p2.visibility > 0.35) {
+      if (p1.visibility > 0.2 && p2.visibility > 0.2) {
         ctx.beginPath();
         ctx.moveTo(p1.x, p1.y);
         ctx.lineTo(p2.x, p2.y);
@@ -898,61 +1136,78 @@ export const LiveSession: React.FC<LiveSessionProps> = ({
       }
     });
 
+    // Color-code individual joints: Red on strained joints, Green on aligned joints
     const activeJoints = [
       L_SHOULDER, R_SHOULDER, L_ELBOW, R_ELBOW, L_WRIST, R_WRIST,
       L_HIP, R_HIP, L_KNEE, R_KNEE, L_ANKLE, R_ANKLE,
     ];
 
-    ctx.fillStyle = "#FFFFFF";
-    ctx.shadowBlur = 8;
     activeJoints.forEach((idx) => {
       const p = pt(idx);
-      if (p.visibility > 0.35) {
+      if (p.visibility > 0.2) {
+        const isStrained =
+          (isValgusFlaw && (idx === L_KNEE || idx === R_KNEE)) ||
+          (isSpineFlaw && (idx === L_HIP || idx === R_HIP || idx === L_SHOULDER));
+
+        ctx.fillStyle = isStrained ? "#EF4444" : "#FFFFFF";
+        ctx.shadowColor = isStrained ? "#EF4444" : "#00F2FE";
+        ctx.shadowBlur = 8;
         ctx.beginPath();
-        ctx.arc(p.x, p.y, 5, 0, Math.PI * 2);
+        ctx.arc(p.x, p.y, isStrained ? 7 : 5, 0, Math.PI * 2);
         ctx.fill();
       }
     });
 
     ctx.shadowBlur = 0;
 
-    // Pick appropriate tracked joint for exercise
+    // 3. Interactive Joint Angle & Target Depth Arc
     const normalizedId = exerciseId.toLowerCase();
     let trackedJoint = pt(L_KNEE);
     let jointLabel = "KNEE";
+    let targetAngleRef = 85;
+
     if (normalizedId.includes("curl") || normalizedId.includes("press") || normalizedId.includes("pushup")) {
       trackedJoint = pt(L_ELBOW);
       jointLabel = "ELBOW";
+      targetAngleRef = normalizedId.includes("curl") ? 45 : 90;
     } else if (normalizedId.includes("deadlift") || normalizedId.includes("row")) {
       trackedJoint = pt(L_HIP);
       jointLabel = "HIP";
+      targetAngleRef = 75;
     }
 
-    if (trackedJoint.visibility > 0.35) {
-      ctx.fillStyle = "rgba(10, 14, 24, 0.85)";
-      ctx.strokeStyle = activeWarning ? "#EF4444" : (phase === "PEAK_HOLD" ? "#10B981" : "#00F2FE");
+    if (trackedJoint.visibility > 0.2) {
+      // Background badge
+      ctx.fillStyle = "rgba(10, 14, 24, 0.9)";
+      ctx.strokeStyle = phase === "LOWEST_POINT" ? "#10B981" : "#00F2FE";
       ctx.lineWidth = 1;
-      const bw = 90;
-      const bh = 24;
+      const bw = 110;
+      const bh = 28;
       if (ctx.roundRect) {
         ctx.beginPath();
-        ctx.roundRect(trackedJoint.x + 12, trackedJoint.y - 12, bw, bh, 4);
+        ctx.roundRect(trackedJoint.x + 12, trackedJoint.y - 14, bw, bh, 6);
         ctx.fill();
         ctx.stroke();
       } else {
-        ctx.fillRect(trackedJoint.x + 12, trackedJoint.y - 12, bw, bh);
-        ctx.strokeRect(trackedJoint.x + 12, trackedJoint.y - 12, bw, bh);
+        ctx.fillRect(trackedJoint.x + 12, trackedJoint.y - 14, bw, bh);
+        ctx.strokeRect(trackedJoint.x + 12, trackedJoint.y - 14, bw, bh);
       }
 
-      ctx.fillStyle = phase === "PEAK_HOLD" ? "#10B981" : "#00F2FE";
+      ctx.fillStyle = phase === "LOWEST_POINT" ? "#10B981" : "#00F2FE";
       ctx.font = "bold 11px monospace";
       ctx.textAlign = "left";
       ctx.fillText(`${pAngle}° ${jointLabel}`, trackedJoint.x + 18, trackedJoint.y + 4);
+
+      // Target depth indicator line
+      ctx.fillStyle = "rgba(255, 255, 255, 0.6)";
+      ctx.font = "9px monospace";
+      ctx.fillText(`Target: ≤${targetAngleRef}°`, trackedJoint.x + 18, trackedJoint.y + 13);
     }
+
     ctx.restore();
   };
 
-  // Webcam Video Frame Feeder & Pose Processor
+  // Video Frame Loop
   useEffect(() => {
     if (!cameraActive || isDemoMode) return;
 
@@ -962,12 +1217,17 @@ export const LiveSession: React.FC<LiveSessionProps> = ({
 
     const pumpFrame = () => {
       if (video.readyState >= 2 && video.videoWidth > 0 && !video.paused) {
-        // If pose engine is not yet initialized, trigger init
+        // Ensure canvas coordinates match video stream 1-to-1
+        const canvas = canvasRef.current;
+        if (canvas && video.videoWidth > 0 && (canvas.width !== video.videoWidth || canvas.height !== video.videoHeight)) {
+          canvas.width = video.videoWidth;
+          canvas.height = video.videoHeight;
+        }
+
         if (!poseRef.current) {
           initPoseEngine();
         }
 
-        // Send frame to MediaPipe Pose if loaded and ready
         if (poseRef.current && !isSendingFrameRef.current) {
           isSendingFrameRef.current = true;
           const frameTimeout = setTimeout(() => {
@@ -1002,7 +1262,7 @@ export const LiveSession: React.FC<LiveSessionProps> = ({
     return () => cancelAnimationFrame(animFrame);
   }, [cameraActive, isDemoMode, initPoseEngine]);
 
-  // Render framing guide while waiting for athlete body detection
+  // Framing guide when waiting for athlete
   useEffect(() => {
     if (cameraActive && !isDemoMode && !usingRealPose) {
       drawFramingGuide();
@@ -1023,10 +1283,10 @@ export const LiveSession: React.FC<LiveSessionProps> = ({
         videoRef.current.srcObject = stream;
         await videoRef.current.play();
         setCameraActive(true);
+        setIsLive(true);
         setIsDemoMode(false);
         setTrackingConfidence("CALIBRATING SENSOR...");
 
-        // Inspect Device Camera Hardware Capabilities for Optical/PTZ Zoom
         const track = stream.getVideoTracks()[0];
         videoTrackRef.current = track;
         let hwZoomAvailable = false;
@@ -1057,23 +1317,15 @@ export const LiveSession: React.FC<LiveSessionProps> = ({
           setZoomLevel(1.0);
         }
 
-        // Ensure Pose engine initializes immediately
         initPoseEngine();
 
-        // 800ms auto-calibration: Transition from calibrating to locked automatically when in frame
         if (calibrationTimerRef.current) clearTimeout(calibrationTimerRef.current);
         calibrationTimerRef.current = setTimeout(() => {
           setTrackingConfidence((prev) => {
             if (prev.includes("CALIBRATING") || prev === "CALIBRATING") {
-              const norm = exerciseId.toLowerCase();
-              const isUpper =
-                norm.includes("curl") ||
-                norm.includes("press") ||
-                norm.includes("raise") ||
-                norm.includes("lateral");
               setUsingRealPose(true);
               lastPoseDetectedTimeRef.current = Date.now();
-              return isUpper ? "DESK / UPPER BODY LOCKED" : "OPTICAL SENSOR LOCKED";
+              return "OPTICAL SENSOR LOCKED";
             }
             return prev;
           });
@@ -1114,13 +1366,17 @@ export const LiveSession: React.FC<LiveSessionProps> = ({
     repsCountRef.current = 0;
     setReps(0);
     setRepsLog([]);
-    fsmStateRef.current = "IDLE";
+    fsmStateRef.current = "STARTING_POSITION";
+    setPhase("STARTING_POSITION");
     smoothPrimaryRef.current = null;
     peakHoldStartRef.current = 0;
     repStartTimeRef.current = 0;
     setTempoNotice(null);
+    setFatigueStatus("fresh");
+    setFatigueNotice(null);
+    smoothnessTrackerRef.current.reset();
     if (tempoNoticeTimerRef.current) clearTimeout(tempoNoticeTimerRef.current);
-    speakVoice(`Session started for ${exerciseName}. Ready on camera.`);
+    speakVoice(`Live evaluation active for ${exerciseName}. Ready on camera.`);
   };
 
   // Stop Session
@@ -1147,23 +1403,23 @@ export const LiveSession: React.FC<LiveSessionProps> = ({
     });
 
     const newSessionId = `sess_${Date.now()}`;
-
-    // Clean and sort actual recorded reps
     const cleanReps = [...repsLog].sort((a, b) => a.rep - b.rep);
     const finalScore = cleanReps.length > 0
       ? Math.round(cleanReps.reduce((acc, r) => acc + (r.score || 90), 0) / cleanReps.length)
       : score;
 
+    const avgKnee = cleanReps.length > 0
+      ? Math.round(cleanReps.reduce((acc, r) => acc + (r.kneeAlignmentScore ?? 92), 0) / cleanReps.length)
+      : 92;
+    const avgBack = cleanReps.length > 0
+      ? Math.round(cleanReps.reduce((acc, r) => acc + (r.backPostureScore ?? 88), 0) / cleanReps.length)
+      : 88;
     const avgRom = cleanReps.length > 0
-      ? Math.round(cleanReps.reduce((acc, r) => acc + (r.rawAngle ? Math.min(100, Math.round(100 - Math.abs(r.rawAngle - 85))) : 90), 0) / cleanReps.length)
+      ? Math.round(cleanReps.reduce((acc, r) => acc + (r.romScore ?? 90), 0) / cleanReps.length)
       : 90;
-    const avgTempo = cleanReps.length > 0
-      ? Math.round(cleanReps.reduce((acc, r) => acc + (r.tempoSeconds && r.tempoSeconds >= 2.0 && r.tempoSeconds <= 3.2 ? 100 : 85), 0) / cleanReps.length)
-      : 88;
-    const avgSym = cleanReps.length > 0 ? 92 : 90;
-    const avgStab = cleanReps.length > 0
-      ? Math.round(cleanReps.reduce((acc, r) => acc + (r.stabilityScore || 88), 0) / cleanReps.length)
-      : 88;
+    const avgSmoothness = cleanReps.length > 0
+      ? Math.round(cleanReps.reduce((acc, r) => acc + (r.smoothnessScore ?? 90), 0) / cleanReps.length)
+      : 90;
 
     const riskCount = cleanReps.filter((r) => r.status === "warning").length;
 
@@ -1178,26 +1434,33 @@ export const LiveSession: React.FC<LiveSessionProps> = ({
       totalReps: cleanReps.length,
       overallScore: finalScore,
       caloriesBurned: calories,
+      fatigueStatus,
+      baselineUsed: baseline?.calibrated ?? false,
       metrics: [
-        { name: "Range of Motion (ROM)", score: avgRom, weight: "35%", note: `Recorded for ${exerciseName}` },
-        { name: "Rep Tempo & Cadence", score: avgTempo, weight: "25%", note: `Controlled real-time execution` },
-        { name: "Bilateral Symmetry", score: avgSym, weight: "20%", note: `Optimal bilateral tracking` },
-        { name: "Joint Stability", score: avgStab, weight: "20%", note: `Spine and pelvic neutrality` },
+        { name: "Knee / Joint Alignment", score: avgKnee, weight: "30%", note: "Coronal tracking & bilateral symmetry" },
+        { name: "Back / Spine Posture", score: avgBack, weight: "40%", note: "Sagittal lordosis vs lumbar rounding" },
+        { name: "Range of Motion (ROM)", score: avgRom, weight: "20%", note: "Target clinical joint depth achievement" },
+        { name: "Movement Smoothness", score: avgSmoothness, weight: "10%", note: "Jerk minimization & steady cadence" },
       ],
       reps: cleanReps.map((r) => ({
         id: r.id,
         rep: r.rep,
         score: r.score,
+        kneeScore: r.kneeAlignmentScore ?? 90,
+        backScore: r.backPostureScore ?? 85,
+        armScore: r.armPositionScore ?? 95,
+        smoothness: r.smoothnessScore ?? 90,
         depth: r.depthAngle,
         tempo: r.tempo,
         status: r.status,
         issue: r.issue,
+        actionableCue: r.actionableCue,
       })),
       aiCoaching: [
         `Completed ${cleanReps.length} repetitions of ${exerciseName} with ${finalScore}/100 composite FitScore.`,
         riskCount > 0
-          ? `${riskCount} form flaw(s) flagged under fatigue. Focus on stabilizing throughout the eccentric descent.`
-          : "Flawless joint angles and cadence maintained across working sets.",
+          ? `${riskCount} form flaw(s) flagged under fatigue. Focus on stabilizing your eccentric descent.`
+          : "Flawless joint angles, cadence, and smoothness maintained across working sets.",
       ],
     };
 
@@ -1224,9 +1487,9 @@ export const LiveSession: React.FC<LiveSessionProps> = ({
           duration_seconds: durationSec,
           overall_fitscore: finalScore,
           rom_score: avgRom,
-          tempo_score: avgTempo,
-          symmetry_score: avgSym,
-          stability_score: avgStab,
+          tempo_score: 90,
+          symmetry_score: avgKnee,
+          stability_score: avgBack,
           injury_risk_count: riskCount,
           ai_coaching_notes: sessionPayload.aiCoaching.join(" "),
           reps: cleanReps.map((r) => ({
@@ -1267,9 +1530,9 @@ export const LiveSession: React.FC<LiveSessionProps> = ({
     speakVoice(`Simulated Rep ${next}! ${statusText}`);
   };
 
-  // EXERCISE-SPECIFIC SYNTHETIC EXOSKELETON RENDERER (Strictly used ONLY in Demo Sandbox Mode)
+  // Synthetic Exoskeleton Renderer (Sandbox Demo Mode Only)
   useEffect(() => {
-    if (!isDemoMode) return; // STRICT GUARD: Never render synthetic skeleton in real camera mode!
+    if (!isDemoMode) return;
 
     const canvas = canvasRef.current;
     if (!canvas) return;
@@ -1282,36 +1545,30 @@ export const LiveSession: React.FC<LiveSessionProps> = ({
     const renderSynthetic = () => {
       ctx.clearRect(0, 0, canvas.width, canvas.height);
 
-      if (isDemoMode) {
-        ctx.fillStyle = "#0B0E14";
-        ctx.fillRect(0, 0, canvas.width, canvas.height);
+      ctx.fillStyle = "#0B0E14";
+      ctx.fillRect(0, 0, canvas.width, canvas.height);
 
-        ctx.strokeStyle = "#161D2B";
-        ctx.lineWidth = 1;
-        for (let x = 0; x < canvas.width; x += 40) {
-          ctx.beginPath();
-          ctx.moveTo(x, 0);
-          ctx.lineTo(x, canvas.height);
-          ctx.stroke();
-        }
-        for (let y = 0; y < canvas.height; y += 40) {
-          ctx.beginPath();
-          ctx.moveTo(0, y);
-          ctx.lineTo(canvas.width, y);
-          ctx.stroke();
-        }
+      ctx.strokeStyle = "#161D2B";
+      ctx.lineWidth = 1;
+      for (let x = 0; x < canvas.width; x += 40) {
+        ctx.beginPath();
+        ctx.moveTo(x, 0);
+        ctx.lineTo(x, canvas.height);
+        ctx.stroke();
+      }
+      for (let y = 0; y < canvas.height; y += 40) {
+        ctx.beginPath();
+        ctx.moveTo(0, y);
+        ctx.lineTo(canvas.width, y);
+        ctx.stroke();
       }
 
       if (isLive || cameraActive) {
         tick += 0.05;
         const cx = canvas.width / 2;
         const cy = canvas.height / 2;
-
         const normalizedId = exerciseId.toLowerCase();
-
-        // Compute exercise-specific cyclic progress if auto-simulate is enabled
         const cycleProgress = autoSimulateDemo ? (Math.sin(tick) + 1) / 2 : 0;
-        const currentAngle = Math.round(170 - cycleProgress * 85);
 
         let head = { x: cx, y: cy - 140 };
         let chest = { x: cx, y: cy - 80 };
@@ -1328,103 +1585,21 @@ export const LiveSession: React.FC<LiveSessionProps> = ({
         let lAnkle = { x: cx - 40, y: cy + 175 };
         let rAnkle = { x: cx + 40, y: cy + 175 };
 
-        // 1. SQUAT KINEMATICS (Hips drop, knees flex outward)
         if (normalizedId.includes("squat")) {
           const squatDrop = cycleProgress * 65;
           const kneeFlare = cycleProgress * 22;
-
           head.y += squatDrop;
           chest.y += squatDrop;
           lShoulder.y += squatDrop;
           rShoulder.y += squatDrop;
           lHip.y += squatDrop;
           rHip.y += squatDrop;
-
           lElbow = { x: cx - 40, y: cy - 50 + squatDrop };
           rElbow = { x: cx + 40, y: cy - 50 + squatDrop };
           lWrist = { x: cx - 25, y: cy - 65 + squatDrop };
           rWrist = { x: cx + 25, y: cy - 65 + squatDrop };
-
           lKnee = { x: cx - 45 - kneeFlare, y: cy + 95 + squatDrop * 0.35 };
           rKnee = { x: cx + 45 + kneeFlare, y: cy + 95 + squatDrop * 0.35 };
-        }
-        // 2. DEADLIFT / ROW KINEMATICS (Hip hinge, torso pitches forward, arms hang down with bar)
-        else if (normalizedId.includes("deadlift") || normalizedId.includes("row")) {
-          const hingeTorsoDrop = cycleProgress * 55;
-          const hipPushBack = cycleProgress * 30;
-
-          head = { x: cx - hingeTorsoDrop * 0.4, y: cy - 140 + hingeTorsoDrop };
-          chest = { x: cx - hingeTorsoDrop * 0.3, y: cy - 80 + hingeTorsoDrop };
-          lShoulder = { x: cx - 45, y: cy - 75 + hingeTorsoDrop };
-          rShoulder = { x: cx + 45, y: cy - 75 + hingeTorsoDrop };
-
-          lHip = { x: cx - 35 + hipPushBack * 0.5, y: cy + 10 };
-          rHip = { x: cx + 35 + hipPushBack * 0.5, y: cy + 10 };
-
-          lKnee = { x: cx - 45, y: cy + 95 + cycleProgress * 15 };
-          rKnee = { x: cx + 45, y: cy + 95 + cycleProgress * 15 };
-
-          lElbow = { x: cx - 45, y: cy - 10 + hingeTorsoDrop };
-          rElbow = { x: cx + 45, y: cy - 10 + hingeTorsoDrop };
-          lWrist = { x: cx - 40, y: cy + 80 + hingeTorsoDrop * 0.5 };
-          rWrist = { x: cx + 40, y: cy + 80 + hingeTorsoDrop * 0.5 };
-        }
-        // 3. OVERHEAD PRESS (Standing straight, arms drive vertically overhead)
-        else if (normalizedId.includes("press")) {
-          const pressReach = cycleProgress * 85;
-          lElbow = { x: cx - 55, y: cy - 50 - pressReach * 0.6 };
-          rElbow = { x: cx + 55, y: cy - 50 - pressReach * 0.6 };
-          lWrist = { x: cx - 45, y: cy - 70 - pressReach };
-          rWrist = { x: cx + 45, y: cy - 70 - pressReach };
-        }
-        // 4. PUSH-UP KINEMATICS (Horizontal plank, chest lowers to floor)
-        else if (normalizedId.includes("pushup")) {
-          const plankDrop = cycleProgress * 40;
-          head = { x: cx - 120, y: cy + 20 + plankDrop };
-          chest = { x: cx - 80, y: cy + 20 + plankDrop };
-          lShoulder = { x: cx - 60, y: cy + 10 + plankDrop };
-          rShoulder = { x: cx - 60, y: cy + 30 + plankDrop };
-
-          lElbow = { x: cx - 40, y: cy - 25 + plankDrop * 0.3 };
-          rElbow = { x: cx - 40, y: cy + 65 + plankDrop * 0.3 };
-          lWrist = { x: cx - 60, y: cy + 30 };
-          rWrist = { x: cx - 60, y: cy + 30 };
-
-          lHip = { x: cx + 20, y: cy + 20 + plankDrop * 0.7 };
-          rHip = { x: cx + 20, y: cy + 20 + plankDrop * 0.7 };
-          lKnee = { x: cx + 90, y: cy + 20 + plankDrop * 0.4 };
-          rKnee = { x: cx + 90, y: cy + 20 + plankDrop * 0.4 };
-          lAnkle = { x: cx + 160, y: cy + 20 };
-          rAnkle = { x: cx + 160, y: cy + 20 };
-        }
-        // 5. BICEP CURL (Elbows static at ribs, forearms curl upwards)
-        else if (normalizedId.includes("curl")) {
-          const curlSweep = cycleProgress * 110;
-          lElbow = { x: cx - 45, y: cy - 10 };
-          rElbow = { x: cx + 45, y: cy - 10 };
-          lWrist = { x: cx - 45, y: cy + 60 - curlSweep };
-          rWrist = { x: cx + 45, y: cy + 60 - curlSweep };
-        }
-        // 6. LATERAL RAISE (Arms abduct outward to T-plane)
-        else if (normalizedId.includes("lateral") || normalizedId.includes("raise")) {
-          const raiseOut = cycleProgress * 75;
-          lElbow = { x: cx - 45 - raiseOut * 0.7, y: cy - 30 - raiseOut * 0.5 };
-          rElbow = { x: cx + 45 + raiseOut * 0.7, y: cy - 30 - raiseOut * 0.5 };
-          lWrist = { x: cx - 50 - raiseOut, y: cy + 20 - raiseOut };
-          rWrist = { x: cx + 50 + raiseOut, y: cy + 20 - raiseOut };
-        }
-        // 7. FORWARD LUNGE (Split stance, front knee bends 90°, rear drops)
-        else if (normalizedId.includes("lunge")) {
-          const lungeDrop = cycleProgress * 55;
-          head.y += lungeDrop;
-          chest.y += lungeDrop;
-          lHip.y += lungeDrop;
-          rHip.y += lungeDrop;
-
-          lKnee = { x: cx - 75, y: cy + 90 + lungeDrop * 0.5 };
-          lAnkle = { x: cx - 75, y: cy + 175 };
-          rKnee = { x: cx + 65, y: cy + 110 + lungeDrop };
-          rAnkle = { x: cx + 90, y: cy + 175 };
         }
 
         const bones = [
@@ -1460,25 +1635,13 @@ export const LiveSession: React.FC<LiveSessionProps> = ({
           head, chest, lShoulder, rShoulder, lElbow, rElbow,
           lWrist, rWrist, lHip, rHip, lKnee, rKnee, lAnkle, rAnkle,
         ];
-
         ctx.fillStyle = "#FFFFFF";
         ctx.shadowBlur = 8;
-        joints.forEach((j) => {
+        joints.forEach((p) => {
           ctx.beginPath();
-          ctx.arc(j.x, j.y, 5, 0, Math.PI * 2);
+          ctx.arc(p.x, p.y, 5, 0, Math.PI * 2);
           ctx.fill();
         });
-
-        ctx.shadowBlur = 0;
-        ctx.fillStyle = "rgba(10, 14, 24, 0.85)";
-        ctx.strokeStyle = "#232D42";
-        ctx.lineWidth = 1;
-
-        ctx.fillRect(cx - 70, cy + 130, 140, 26);
-        ctx.strokeRect(cx - 70, cy + 130, 140, 26);
-        ctx.fillStyle = "#00F2FE";
-        ctx.font = "bold 11px monospace";
-        ctx.fillText(`${exerciseName.slice(0, 14)}: ${currentAngle}°`, cx - 62, cy + 147);
       }
 
       animId = requestAnimationFrame(renderSynthetic);
@@ -1486,69 +1649,129 @@ export const LiveSession: React.FC<LiveSessionProps> = ({
 
     animId = requestAnimationFrame(renderSynthetic);
     return () => cancelAnimationFrame(animId);
-  }, [cameraActive, isDemoMode, isLive, exerciseId, exerciseName, activeWarning, autoSimulateDemo, usingRealPose]);
+  }, [isDemoMode, isLive, cameraActive, autoSimulateDemo, exerciseId, activeWarning]);
 
   return (
     <div className="space-y-6">
-      {/* Session Title Header */}
-      <div className="p-[1px] rounded-2xl bg-gradient-to-r from-cyan-500/30 via-blue-600/20 to-indigo-600/20 shadow-xl shadow-cyan-950/20">
-        <div className="rounded-[calc(1rem-1px)] bg-[#0C111E] p-5 flex flex-col sm:flex-row items-start sm:items-center justify-between gap-4">
+      {/* Top Header Bar with Exercise & Mode Controls */}
+      <div className="flex flex-col md:flex-row items-start md:items-center justify-between gap-4 bg-[#0D121F] p-5 rounded-2xl border border-white/[0.08] shadow-2xl relative overflow-hidden">
+        <div className="absolute inset-x-0 top-0 h-[1px] bg-gradient-to-r from-transparent via-cyan-500/30 to-transparent pointer-events-none" />
+
+        <div className="flex items-center gap-4 flex-wrap">
           <div>
             <div className="flex items-center gap-2">
-              <span className="w-2.5 h-2.5 rounded-full bg-cyan-400 animate-pulse" />
-              <span className="text-xs font-mono text-cyan-400 font-bold uppercase tracking-wider">
+              <span className="w-2 h-2 rounded-full bg-cyan-400 animate-pulse" />
+              <span className="text-[11px] font-mono uppercase font-bold text-cyan-400 tracking-wider">
                 {exerciseCategory} | {exerciseName}
               </span>
+
+              {/* Auto-Detection Indicator */}
+              {autoDetectExercise && (
+                <span className="inline-flex items-center gap-1 text-[10px] font-mono px-2 py-0.5 rounded-full bg-cyan-500/20 text-cyan-300 border border-cyan-500/40 font-bold">
+                  <Zap className="w-3 h-3 text-cyan-400" /> Auto-Detecting
+                </span>
+              )}
             </div>
-            <h2 className="text-2xl font-black text-white mt-1 tracking-tight">
-              Biomechanical Kinematics Studio
+            <h2 className="text-xl sm:text-2xl font-black text-white mt-0.5 tracking-tight">
+              Intelligent Real-Time Movement Studio
             </h2>
           </div>
+        </div>
 
-          {/* Controls */}
-          <div className="flex items-center gap-3">
+        {/* Action Controls: Auto-Detect, Ghost Skeleton, Baseline Calibrate, Voice Coach, Start/Stop */}
+        <div className="flex items-center gap-2 flex-wrap">
+          {/* Ghost Skeleton Toggle */}
+          <button
+            onClick={() => setShowGhostSkeleton(!showGhostSkeleton)}
+            className={`px-3 py-1.5 rounded-xl border text-xs font-mono font-semibold flex items-center gap-1.5 transition-all cursor-pointer ${
+              showGhostSkeleton
+                ? "bg-emerald-500/15 border-emerald-500/40 text-emerald-300"
+                : "bg-[#070A12] border-white/10 text-slate-400 hover:text-white"
+            }`}
+            title="Toggle Ideal Reference Skeleton Ghost Overlay"
+          >
+            <Eye className="w-3.5 h-3.5" />
+            <span>Ideal Ghost: {showGhostSkeleton ? "ON" : "OFF"}</span>
+          </button>
+
+          {/* Auto-Detect Exercise Toggle */}
+          <button
+            onClick={() => setAutoDetectExercise(!autoDetectExercise)}
+            className={`px-3 py-1.5 rounded-xl border text-xs font-mono font-semibold flex items-center gap-1.5 transition-all cursor-pointer ${
+              autoDetectExercise
+                ? "bg-cyan-500/15 border-cyan-500/40 text-cyan-300"
+                : "bg-[#070A12] border-white/10 text-slate-400 hover:text-white"
+            }`}
+            title="Automatically recognize exercise being performed"
+          >
+            <Zap className="w-3.5 h-3.5" />
+            <span>Auto-Detect: {autoDetectExercise ? "ON" : "OFF"}</span>
+          </button>
+
+          {/* Calibrate Baseline Button */}
+          <button
+            onClick={handleStartBaselineCalibration}
+            disabled={isCalibratingBaseline || !cameraActive}
+            className={`px-3 py-1.5 rounded-xl border text-xs font-mono font-semibold flex items-center gap-1.5 transition-all cursor-pointer ${
+              baseline?.calibrated
+                ? "bg-emerald-500/10 border-emerald-500/30 text-emerald-400"
+                : "bg-[#070A12] border-white/10 text-slate-400 hover:text-white"
+            }`}
+            title="Calibrate your personal movement baseline"
+          >
+            <UserCheck className="w-3.5 h-3.5" />
+            <span>
+              {isCalibratingBaseline
+                ? `Hold Stance (${calibrationCountdown}s)`
+                : baseline?.calibrated
+                ? "Baseline Active ✓"
+                : "Calibrate Baseline"}
+            </span>
+          </button>
+
+          {/* Audio Coach Toggle */}
+          <button
+            onClick={() => setVoiceCoach(!voiceCoach)}
+            className={`p-2 rounded-xl border transition-all cursor-pointer ${
+              voiceCoach
+                ? "bg-cyan-500/15 border-cyan-500/40 text-cyan-400"
+                : "bg-[#070A12] border-white/10 text-slate-500 hover:text-slate-300"
+            }`}
+            title="Toggle Voice AI Coaching"
+          >
+            {voiceCoach ? <Volume2 className="w-4 h-4" /> : <VolumeX className="w-4 h-4" />}
+          </button>
+
+          {/* Start / Stop Session */}
+          {!isLive ? (
             <button
-              onClick={() => setVoiceCoach(!voiceCoach)}
-              className={`p-2.5 rounded-xl border transition-all cursor-pointer ${
-                voiceCoach
-                  ? "bg-cyan-500/15 border-cyan-500/40 text-cyan-400 shadow-md shadow-cyan-950/20"
-                  : "bg-[#070A12] border-white/10 text-slate-500 hover:text-slate-300"
-              }`}
-              title="Toggle Voice AI Coaching"
+              onClick={handleStart}
+              className="group inline-flex items-center gap-2 pl-4 pr-2.5 py-2 rounded-full bg-gradient-to-r from-cyan-500 to-blue-600 hover:from-cyan-400 hover:to-blue-500 text-white font-bold text-xs shadow-lg shadow-cyan-500/25 transition-all active:scale-98 cursor-pointer"
             >
-              {voiceCoach ? <Volume2 className="w-4 h-4" /> : <VolumeX className="w-4 h-4" />}
+              <span>Start Live Evaluation</span>
+              <span className="w-6 h-6 rounded-full bg-white/20 flex items-center justify-center transition-transform group-hover:translate-x-0.5">
+                <Play className="w-3.5 h-3.5 fill-current" />
+              </span>
             </button>
-
-            {!isLive ? (
-              <button
-                onClick={handleStart}
-                className="group inline-flex items-center gap-2.5 pl-5 pr-2.5 py-2.5 rounded-full bg-gradient-to-r from-cyan-500 to-blue-600 hover:from-cyan-400 hover:to-blue-500 text-white font-bold text-xs shadow-lg shadow-cyan-500/25 transition-all active:scale-98 cursor-pointer"
-              >
-                <span>Start Live Evaluation</span>
-                <span className="w-6 h-6 rounded-full bg-white/20 flex items-center justify-center transition-transform group-hover:translate-x-0.5">
-                  <Play className="w-3.5 h-3.5 fill-current" />
-                </span>
-              </button>
-            ) : (
-              <button
-                onClick={handleStop}
-                className="group inline-flex items-center gap-2.5 pl-5 pr-2.5 py-2.5 rounded-full bg-gradient-to-r from-red-600 to-rose-600 hover:from-red-500 hover:to-rose-500 text-white font-bold text-xs shadow-lg shadow-red-600/25 transition-all active:scale-98 cursor-pointer"
-              >
-                <span>Finish &amp; Save Session</span>
-                <span className="w-6 h-6 rounded-full bg-white/20 flex items-center justify-center transition-transform group-hover:scale-105">
-                  <Square className="w-3.5 h-3.5 fill-current" />
-                </span>
-              </button>
-            )}
-          </div>
+          ) : (
+            <button
+              onClick={handleStop}
+              className="group inline-flex items-center gap-2 pl-4 pr-2.5 py-2 rounded-full bg-gradient-to-r from-red-600 to-rose-600 hover:from-red-500 hover:to-rose-500 text-white font-bold text-xs shadow-lg shadow-red-600/25 transition-all active:scale-98 cursor-pointer"
+            >
+              <span>Finish &amp; Save Session</span>
+              <span className="w-6 h-6 rounded-full bg-white/20 flex items-center justify-center transition-transform group-hover:scale-105">
+                <Square className="w-3.5 h-3.5 fill-current" />
+              </span>
+            </button>
+          )}
         </div>
       </div>
 
-      {/* Main Biomechanics Viewport Grid */}
+      {/* Main Biomechanics Studio Grid */}
       <div className="grid grid-cols-1 lg:grid-cols-3 gap-6">
-        {/* Webcam Viewport (Left 2 cols) */}
+        {/* Left 2 Cols: Camera Feed & Canvas */}
         <div className="lg:col-span-2 relative rounded-2xl overflow-hidden bg-black border border-[#232D42] shadow-2xl min-h-[440px] flex items-center justify-center">
-          {/* Zoomable Container: Scales video & canvas together seamlessly when digital zoom is active */}
+          {/* Zoomable Container */}
           <div
             className="absolute inset-0 w-full h-full overflow-hidden flex items-center justify-center"
             style={{
@@ -1557,7 +1780,6 @@ export const LiveSession: React.FC<LiveSessionProps> = ({
               transition: "transform 0.25s cubic-bezier(0.16, 1, 0.3, 1)",
             }}
           >
-            {/* Native HTML5 Video for user camera */}
             <video
               ref={videoRef}
               playsInline
@@ -1567,7 +1789,6 @@ export const LiveSession: React.FC<LiveSessionProps> = ({
               }`}
             />
 
-            {/* Canvas overlay for skeletal landmarks */}
             <canvas
               ref={canvasRef}
               width={720}
@@ -1576,14 +1797,14 @@ export const LiveSession: React.FC<LiveSessionProps> = ({
             />
           </div>
 
-          {/* Device-Aware Zoom & Unzoom Controls */}
+          {/* Zoom & Unzoom Controls */}
           {cameraActive && !isDemoMode && (
             <div className="absolute top-16 right-4 z-20 flex flex-col items-end gap-1.5 pointer-events-auto">
               <div className="bg-[#0B0E14]/90 backdrop-blur-md px-2.5 py-1.5 rounded-2xl border border-white/10 shadow-2xl flex items-center gap-1.5">
                 <button
                   onClick={zoomOut}
                   disabled={zoomLevel <= zoomRange.min}
-                  className="w-7 h-7 rounded-lg bg-white/5 hover:bg-white/15 disabled:opacity-30 disabled:hover:bg-white/5 border border-white/10 flex items-center justify-center text-slate-300 hover:text-white transition-all cursor-pointer active:scale-95"
+                  className="w-7 h-7 rounded-lg bg-white/5 hover:bg-white/15 disabled:opacity-30 border border-white/10 flex items-center justify-center text-slate-300 hover:text-white transition-all cursor-pointer active:scale-95"
                   title="Unzoom / Wide View (-)"
                 >
                   <ZoomOut className="w-3.5 h-3.5" />
@@ -1592,7 +1813,7 @@ export const LiveSession: React.FC<LiveSessionProps> = ({
                 <button
                   onClick={resetZoom}
                   className="px-2 py-0.5 rounded-md bg-cyan-500/15 hover:bg-cyan-500/25 border border-cyan-500/40 text-cyan-300 font-mono text-xs font-bold transition-all cursor-pointer"
-                  title="Click to reset to 1.0x"
+                  title="Reset to 1.0x"
                 >
                   {zoomLevel.toFixed(1)}x
                 </button>
@@ -1600,70 +1821,16 @@ export const LiveSession: React.FC<LiveSessionProps> = ({
                 <button
                   onClick={zoomIn}
                   disabled={zoomLevel >= zoomRange.max}
-                  className="w-7 h-7 rounded-lg bg-white/5 hover:bg-white/15 disabled:opacity-30 disabled:hover:bg-white/5 border border-white/10 flex items-center justify-center text-slate-300 hover:text-white transition-all cursor-pointer active:scale-95"
+                  className="w-7 h-7 rounded-lg bg-white/5 hover:bg-white/15 disabled:opacity-30 border border-white/10 flex items-center justify-center text-slate-300 hover:text-white transition-all cursor-pointer active:scale-95"
                   title="Zoom In (+)"
                 >
                   <ZoomIn className="w-3.5 h-3.5" />
                 </button>
               </div>
-
-              {/* Capability Status Badge */}
-              <div className="flex items-center gap-1.5 px-2.5 py-0.5 rounded-full bg-black/75 backdrop-blur-sm border border-white/10 text-[10px] font-mono text-slate-300">
-                <span className={`w-1.5 h-1.5 rounded-full ${isHardwareZoom ? "bg-emerald-400 animate-pulse" : "bg-cyan-400"}`} />
-                <span>{isHardwareZoom ? "Hardware Camera PTZ Zoom" : "Digital Wide & Focus"}</span>
-              </div>
-
-              {/* Quick Preset Buttons */}
-              <div className="flex items-center gap-1 bg-[#0B0E14]/85 backdrop-blur-md p-1 rounded-xl border border-white/10 text-[10px] font-mono">
-                <button
-                  onClick={() => handleZoomChange(0.8)}
-                  className={`px-2 py-0.5 rounded transition-colors cursor-pointer ${
-                    Math.abs(zoomLevel - 0.8) < 0.05
-                      ? "bg-cyan-500 text-black font-bold"
-                      : "text-slate-400 hover:text-white hover:bg-white/10"
-                  }`}
-                  title="Unzoom to 0.8x for wider room view"
-                >
-                  0.8x Wide
-                </button>
-                <button
-                  onClick={() => handleZoomChange(1.0)}
-                  className={`px-2 py-0.5 rounded transition-colors cursor-pointer ${
-                    Math.abs(zoomLevel - 1.0) < 0.05
-                      ? "bg-cyan-500 text-black font-bold"
-                      : "text-slate-400 hover:text-white hover:bg-white/10"
-                  }`}
-                  title="Default 1.0x view"
-                >
-                  1.0x
-                </button>
-                <button
-                  onClick={() => handleZoomChange(1.4)}
-                  className={`px-2 py-0.5 rounded transition-colors cursor-pointer ${
-                    Math.abs(zoomLevel - 1.4) < 0.05
-                      ? "bg-cyan-500 text-black font-bold"
-                      : "text-slate-400 hover:text-white hover:bg-white/10"
-                  }`}
-                  title="1.4x medium focus"
-                >
-                  1.4x
-                </button>
-                <button
-                  onClick={() => handleZoomChange(1.8)}
-                  className={`px-2 py-0.5 rounded transition-colors cursor-pointer ${
-                    Math.abs(zoomLevel - 1.8) < 0.05
-                      ? "bg-cyan-500 text-black font-bold"
-                      : "text-slate-400 hover:text-white hover:bg-white/10"
-                  }`}
-                  title="1.8x close-up framing"
-                >
-                  1.8x
-                </button>
-              </div>
             </div>
           )}
 
-          {/* Idle state camera activator */}
+          {/* Idle Camera Activator */}
           {!cameraActive && (
             <div className="text-center z-20 space-y-4 p-8">
               <div className="w-16 h-16 rounded-2xl bg-[#141923] border border-[#232D42] flex items-center justify-center mx-auto text-slate-400 shadow-xl">
@@ -1693,32 +1860,50 @@ export const LiveSession: React.FC<LiveSessionProps> = ({
             </div>
           )}
 
-          {/* Top overlay metrics HUD */}
+          {/* Top Overlay HUD Badges */}
           {cameraActive && (
             <div className="absolute top-4 left-4 right-4 z-20 flex items-center justify-between pointer-events-none">
-              <div className="flex items-center gap-2 bg-[#0B0E14]/80 backdrop-blur-md px-3 py-1.5 rounded-xl border border-[#232D42] text-xs">
+              <div className="flex items-center gap-2 bg-[#0B0E14]/85 backdrop-blur-md px-3 py-1.5 rounded-xl border border-[#232D42] text-xs">
                 <span className="w-2 h-2 rounded-full bg-emerald-400 animate-ping" />
                 <span className="font-mono text-emerald-400 font-bold">
-                  {usingRealPose ? "BLAZEPOSE 3D ONLINE" : "OPTICAL SENSOR 60 FPS"}
+                  {usingRealPose ? "BLAZEPOSE 3D ONLINE" : "OPTICAL SENSOR READY"}
                 </span>
                 <span className="text-slate-500">|</span>
                 <span className="text-slate-300 font-mono text-[11px]">{trackingConfidence}</span>
               </div>
 
-              {isDemoMode ? (
-                <div className="bg-amber-500/20 backdrop-blur-md text-amber-300 text-xs px-3 py-1 rounded-xl border border-amber-500/40 font-semibold flex items-center gap-1.5">
-                  <Sparkles className="w-3.5 h-3.5" /> Synthetic Demo Sandbox
-                </div>
-              ) : (
-                <div className="bg-cyan-500/20 backdrop-blur-md text-cyan-300 text-xs px-3 py-1 rounded-xl border border-cyan-500/40 font-semibold flex items-center gap-1.5">
-                  <ShieldCheck className="w-3.5 h-3.5 text-cyan-400" /> Active Movement Gate
+              {/* Ghost Skeleton Indicator */}
+              {showGhostSkeleton && (
+                <div className="bg-emerald-500/20 backdrop-blur-md text-emerald-300 text-xs px-3 py-1 rounded-xl border border-emerald-500/40 font-semibold flex items-center gap-1.5">
+                  <Eye className="w-3.5 h-3.5 text-emerald-400" /> Ideal Ghost Guide (🟢) Active
                 </div>
               )}
             </div>
           )}
 
-          {/* Bottom HUD warning drawer */}
-          <div className="absolute bottom-4 left-4 right-4 z-20">
+          {/* Positive Real-Time Corrective Guidance Drawer */}
+          <div className="absolute bottom-4 left-4 right-4 z-20 space-y-2">
+            {liveCorrectiveFeedback && liveCorrectiveFeedback.severity !== "none" && (
+              <div className="flex items-center gap-2.5 p-3 rounded-xl bg-cyan-950/90 border border-cyan-500/40 text-cyan-200 text-xs shadow-2xl backdrop-blur-md animate-fade-in">
+                <CheckCircle2 className="w-4 h-4 text-cyan-400 flex-shrink-0" />
+                <div className="flex-1">
+                  <span className="font-bold text-white mr-1.5 uppercase font-mono text-[11px]">Coach:</span>
+                  <span>{liveCorrectiveFeedback.actionableCue}</span>
+                </div>
+              </div>
+            )}
+
+            {/* Fatigue Warning Banner */}
+            {fatigueNotice && (
+              <div className="flex items-center gap-2.5 p-3 rounded-xl bg-red-950/90 border border-red-500/40 text-red-200 text-xs shadow-2xl backdrop-blur-md animate-bounce-short">
+                <Flame className="w-4 h-4 text-red-400 flex-shrink-0 animate-pulse" />
+                <div className="flex-1">
+                  <span className="font-bold text-white mr-1.5 uppercase font-mono text-[11px]">Fatigue Alert:</span>
+                  <span>{fatigueNotice}</span>
+                </div>
+              </div>
+            )}
+
             <InjuryAlert
               activeWarning={activeWarning}
               onDismiss={() => setActiveWarning(null)}
@@ -1726,103 +1911,131 @@ export const LiveSession: React.FC<LiveSessionProps> = ({
           </div>
         </div>
 
-        {/* Real-Time Telemetry & Gauges (Right 1 col) */}
+        {/* Right 1 Col: Score Gauge, Rep Counter & Live Posture Breakdown */}
         <div className="space-y-4">
           {/* FitScore Circular Gauge */}
           <div className="p-[1px] rounded-2xl bg-gradient-to-b from-white/[0.12] to-white/[0.02] shadow-xl shadow-black/40">
-            <div className="rounded-[calc(1rem-1px)] bg-[#0C111E] p-6 flex flex-col items-center justify-center text-center relative overflow-hidden">
+            <div className="rounded-[calc(1rem-1px)] bg-[#0C111E] p-5 flex flex-col items-center justify-center text-center relative overflow-hidden">
               <div className="absolute inset-x-0 top-0 h-[1px] bg-gradient-to-r from-transparent via-white/10 to-transparent pointer-events-none" />
               <h3 className="text-xs font-mono font-bold uppercase tracking-wider text-slate-400 mb-2">
-                Instant Form Score
+                Real-Time FitScore Index
               </h3>
-              <ScoreGauge score={score} size={150} strokeWidth={12} />
-              <p className="text-xs text-slate-400 mt-3 font-medium">
-                Pillars: ROM 35% | Tempo 25% | Symmetry 20% | Stability 20%
+              <ScoreGauge score={score} size={145} strokeWidth={12} />
+              <p className="text-[11px] font-mono text-cyan-400 mt-2 font-medium">
+                FitScore = 0.4(Posture) + 0.3(Alignment) + 0.2(ROM) + 0.1(Smoothness)
               </p>
             </div>
           </div>
 
-          {/* Rep Counter with True FSM Phase */}
+          {/* 5-Phase Rep Counter */}
+          <RepCounter
+            reps={reps}
+            targetReps={targetReps}
+            phase={phase}
+            fatigueStatus={fatigueStatus}
+          />
+
+          {/* Itemized Posture Scoring Breakdown (Live Rep Card) */}
           <div className="p-[1px] rounded-2xl bg-gradient-to-b from-white/[0.12] to-white/[0.02] shadow-xl shadow-black/40">
-            <div className="rounded-[calc(1rem-1px)] bg-[#0C111E] p-6">
-              <RepCounter reps={reps} targetReps={targetReps} phase={phase} />
-
-              {tempoNotice && (
-                <div className="mt-3 flex items-center gap-2 p-2.5 rounded-xl bg-amber-500/10 border border-amber-500/30 text-amber-300 text-[11px] font-bold uppercase tracking-wider">
-                  <AlertTriangle className="w-3.5 h-3.5 flex-shrink-0" />
-                  <span>{tempoNotice}</span>
-                </div>
-              )}
-
-              <div className="mt-4 pt-4 border-t border-white/[0.06] space-y-2">
-                <div className="flex items-center justify-between text-xs">
-                  <span className="text-slate-400">Movement Sensor:</span>
-                  <span className={`font-mono font-bold ${phase !== "IDLE" ? "text-cyan-400" : "text-slate-500"}`}>
-                    {phase === "IDLE" ? "WAITING FOR REP INITIATION" : `ACTIVE (${phase})`}
-                  </span>
-                </div>
-
-                <div className="flex items-center justify-between text-xs">
-                  <span className="text-slate-400">Primary Measured Angle:</span>
-                  <span className="font-mono text-cyan-400 font-bold">{primaryAngle}°</span>
-                </div>
-
-                <div className="flex items-center justify-between text-xs">
-                  <span className="text-slate-400">Motion Detection Status:</span>
-                  <span className="font-mono text-emerald-400 font-bold">
-                    {usingRealPose ? "33 Keypoints Locked" : "Optical Delta Verified"}
-                  </span>
-                </div>
+            <div className="rounded-[calc(1rem-1px)] bg-[#0C111E] p-4 space-y-3">
+              <div className="flex items-center justify-between border-b border-white/[0.06] pb-2">
+                <span className="text-[11px] font-mono font-bold uppercase text-slate-300">
+                  Itemized Posture Scores
+                </span>
+                <span className="text-[10px] font-mono text-cyan-400">Live Breakdown</span>
               </div>
 
-              {/* Demo Mode Manual & Cadence Controls */}
-              {isDemoMode && (
-                <div className="mt-4 pt-3 border-t border-white/[0.08] space-y-2 bg-[#090D15] p-3 rounded-xl">
-                  <div className="flex items-center justify-between">
-                    <span className="text-[11px] font-mono font-semibold text-amber-400">
-                      Sandbox Simulation Tools:
+              <div className="space-y-2 text-xs">
+                {/* Knee / Joint Alignment */}
+                <div className="flex items-center justify-between">
+                  <span className="text-slate-400">Knee Alignment:</span>
+                  <div className="flex items-center gap-2">
+                    <div className="w-16 h-1.5 rounded-full bg-white/10 overflow-hidden">
+                      <div
+                        className="h-full bg-cyan-400 rounded-full"
+                        style={{ width: `${liveBreakdown.knee}%` }}
+                      />
+                    </div>
+                    <span className="font-mono font-bold text-white w-8 text-right">
+                      {liveBreakdown.knee}%
                     </span>
-                    <button
-                      onClick={() => setAutoSimulateDemo(!autoSimulateDemo)}
-                      className={`text-[10px] font-mono px-2 py-0.5 rounded border transition-colors cursor-pointer ${
-                        autoSimulateDemo
-                          ? "bg-amber-500/20 border-amber-500/40 text-amber-300"
-                          : "bg-slate-800 border-white/10 text-slate-400"
-                      }`}
-                    >
-                      {autoSimulateDemo ? "Auto-Loop ON" : "Auto-Loop OFF"}
-                    </button>
                   </div>
-                  <Button
-                    onClick={triggerManualSimulatedRep}
-                    variant="secondary"
-                    size="sm"
-                    className="w-full text-xs"
-                  >
-                    <RotateCcw className="w-3.5 h-3.5 mr-1" />
-                    Simulate 1 Completed Rep
-                  </Button>
                 </div>
-              )}
+
+                {/* Back / Spine Posture */}
+                <div className="flex items-center justify-between">
+                  <span className="text-slate-400">Back Posture:</span>
+                  <div className="flex items-center gap-2">
+                    <div className="w-16 h-1.5 rounded-full bg-white/10 overflow-hidden">
+                      <div
+                        className="h-full bg-emerald-400 rounded-full"
+                        style={{ width: `${liveBreakdown.back}%` }}
+                      />
+                    </div>
+                    <span className="font-mono font-bold text-white w-8 text-right">
+                      {liveBreakdown.back}%
+                    </span>
+                  </div>
+                </div>
+
+                {/* Arm / Upper Position */}
+                <div className="flex items-center justify-between">
+                  <span className="text-slate-400">Arm / Upper Position:</span>
+                  <div className="flex items-center gap-2">
+                    <div className="w-16 h-1.5 rounded-full bg-white/10 overflow-hidden">
+                      <div
+                        className="h-full bg-blue-400 rounded-full"
+                        style={{ width: `${liveBreakdown.arm}%` }}
+                      />
+                    </div>
+                    <span className="font-mono font-bold text-white w-8 text-right">
+                      {liveBreakdown.arm}%
+                    </span>
+                  </div>
+                </div>
+
+                {/* Smoothness & Jerk */}
+                <div className="flex items-center justify-between">
+                  <span className="text-slate-400">Movement Smoothness:</span>
+                  <div className="flex items-center gap-2">
+                    <div className="w-16 h-1.5 rounded-full bg-white/10 overflow-hidden">
+                      <div
+                        className="h-full bg-purple-400 rounded-full"
+                        style={{ width: `${liveBreakdown.smoothness}%` }}
+                      />
+                    </div>
+                    <span className="font-mono font-bold text-white w-8 text-right">
+                      {liveBreakdown.smoothness}%
+                    </span>
+                  </div>
+                </div>
+              </div>
             </div>
           </div>
         </div>
       </div>
 
-      {/* Live Rep-by-Rep Precision Biomechanics Table */}
+      {/* Live Rep-by-Rep Precision Telemetry Table */}
       <div className="p-[1px] rounded-2xl bg-gradient-to-b from-white/[0.12] to-white/[0.02] shadow-xl shadow-black/40">
         <div className="rounded-[calc(1rem-1px)] bg-[#0C111E] p-6 space-y-4">
           <div className="flex flex-col sm:flex-row items-start sm:items-center justify-between gap-2 pb-3 border-b border-white/[0.08]">
             <div className="flex items-center gap-2">
               <Sparkles className="w-4 h-4 text-cyan-400" />
               <h3 className="text-sm font-bold text-white tracking-tight">
-                Live Rep-by-Rep Precision Telemetry Log
+                Rep-by-Rep Movement Quality Ledger
               </h3>
             </div>
             <div className="flex items-center gap-3 text-xs font-mono">
-              <span className="text-slate-400">Target Depth: <strong className="text-cyan-400">{exerciseDepth}</strong></span>
+              <span className="text-slate-400">
+                Baseline:{" "}
+                <strong className={baseline?.calibrated ? "text-emerald-400" : "text-slate-400"}>
+                  {baseline?.calibrated ? "Personalized Active" : "Standard Model"}
+                </strong>
+              </span>
               <span className="text-slate-600">•</span>
-              <span className="text-slate-400">Total Recorded: <strong className="text-white">{repsLog.length} Reps</strong></span>
+              <span className="text-slate-400">
+                Recorded: <strong className="text-white">{repsLog.length} Reps</strong>
+              </span>
             </div>
           </div>
 
@@ -1838,10 +2051,12 @@ export const LiveSession: React.FC<LiveSessionProps> = ({
                   <tr>
                     <th className="pb-2.5">Rep #</th>
                     <th className="pb-2.5">FitScore</th>
-                    <th className="pb-2.5">Hip / Joint Depth</th>
-                    <th className="pb-2.5">Tempo</th>
-                    <th className="pb-2.5">Bilateral Symmetry</th>
-                    <th className="pb-2.5">Status</th>
+                    <th className="pb-2.5">Knee Align</th>
+                    <th className="pb-2.5">Back Posture</th>
+                    <th className="pb-2.5">Arm Position</th>
+                    <th className="pb-2.5">Smoothness</th>
+                    <th className="pb-2.5">ROM Depth</th>
+                    <th className="pb-2.5">Actionable Coaching Advice</th>
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-white/[0.06]">
@@ -1849,33 +2064,36 @@ export const LiveSession: React.FC<LiveSessionProps> = ({
                     <tr key={`live-rep-row-${r.rep}-${idx}`} className="hover:bg-[#151C2C]/50 transition-colors">
                       <td className="py-3 font-mono font-bold text-white">Rep {r.rep}</td>
                       <td className="py-3 font-mono font-bold">
-                        <span className={`inline-flex items-center px-2 py-0.5 rounded-md text-[11px] font-bold ${
-                          r.score >= 90
-                            ? "bg-emerald-500/10 text-emerald-400 border border-emerald-500/30"
-                            : r.score >= 80
-                            ? "bg-cyan-500/10 text-cyan-400 border border-cyan-500/30"
-                            : "bg-amber-500/10 text-amber-400 border border-amber-500/30"
-                        }`}>
-                          {r.score}
+                        <span
+                          className={`inline-flex items-center px-2 py-0.5 rounded-md text-[11px] font-bold ${
+                            r.score >= 90
+                              ? "bg-emerald-500/10 text-emerald-400 border border-emerald-500/30"
+                              : r.score >= 80
+                              ? "bg-cyan-500/10 text-cyan-400 border border-cyan-500/30"
+                              : "bg-amber-500/10 text-amber-400 border border-amber-500/30"
+                          }`}
+                        >
+                          {r.score}/100
                         </span>
                       </td>
-                      <td className="py-3 font-mono text-cyan-300 font-medium">{r.depthLabel}</td>
-                      <td className="py-3 font-mono text-slate-300">{r.tempo}</td>
-                      <td className="py-3 font-mono text-slate-400">{r.symmetryDiscrepancy}</td>
+                      <td className="py-3 font-mono text-cyan-300 font-medium">
+                        {r.kneeAlignmentScore ?? 90}%
+                      </td>
+                      <td className="py-3 font-mono text-emerald-300 font-medium">
+                        {r.backPostureScore ?? 85}%
+                      </td>
+                      <td className="py-3 font-mono text-blue-300 font-medium">
+                        {r.armPositionScore ?? 95}%
+                      </td>
+                      <td className="py-3 font-mono text-purple-300 font-medium">
+                        {r.smoothnessScore ?? 92}%
+                      </td>
+                      <td className="py-3 font-mono text-slate-300">{r.depthLabel}</td>
                       <td className="py-3">
-                        {r.status === "optimal" ? (
-                          <span className="inline-flex items-center gap-1.5 text-[11px] text-emerald-400 font-semibold">
-                            <CheckCircle2 className="w-3.5 h-3.5" /> {r.statusText}
-                          </span>
-                        ) : r.status === "warning" ? (
-                          <span className="inline-flex items-center gap-1.5 text-[11px] text-red-400 font-semibold">
-                            <AlertTriangle className="w-3.5 h-3.5" /> {r.statusText}
-                          </span>
-                        ) : (
-                          <span className="inline-flex items-center gap-1.5 text-[11px] text-amber-400 font-semibold">
-                            <AlertTriangle className="w-3.5 h-3.5" /> {r.statusText}
-                          </span>
-                        )}
+                        <span className="text-[11px] text-emerald-300 flex items-center gap-1.5 font-medium">
+                          <CheckCircle2 className="w-3.5 h-3.5 text-emerald-400 flex-shrink-0" />
+                          <span>{r.actionableCue || "Maintain current alignment and tempo."}</span>
+                        </span>
                       </td>
                     </tr>
                   ))}

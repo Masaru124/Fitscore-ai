@@ -1,10 +1,9 @@
 "use client";
 
-import React, { useState } from "react";
+import React, { useState, useEffect } from "react";
 import { Card } from "@/components/ui/Card";
 
-// ponytail: Pure SVG line & gradient area chart with zero third-party chart library dependencies
-interface DataPoint {
+export interface DataPoint {
   date: string;
   score: number;
   reps: number;
@@ -15,17 +14,54 @@ interface TrendChartProps {
 }
 
 const defaultData: DataPoint[] = [
-  { date: "Mon", score: 72, reps: 35 },
-  { date: "Tue", score: 76, reps: 42 },
-  { date: "Wed", score: 81, reps: 50 },
-  { date: "Thu", score: 79, reps: 45 },
-  { date: "Fri", score: 88, reps: 55 },
-  { date: "Sat", score: 85, reps: 48 },
-  { date: "Sun", score: 92, reps: 60 },
+  { date: "Day 1", score: 72, reps: 20 },
+  { date: "Day 2", score: 76, reps: 25 },
+  { date: "Day 3", score: 81, reps: 30 },
+  { date: "Day 4", score: 79, reps: 28 },
+  { date: "Day 5", score: 85, reps: 35 },
+  { date: "Day 6", score: 88, reps: 40 },
+  { date: "Day 7", score: 92, reps: 45 },
 ];
 
-export const TrendChart: React.FC<TrendChartProps> = ({ data = defaultData }) => {
+export const TrendChart: React.FC<TrendChartProps> = ({ data: initialData }) => {
+  const [chartData, setChartData] = useState<DataPoint[]>(initialData || defaultData);
   const [hoveredIdx, setHoveredIdx] = useState<number | null>(null);
+  const [isUsingRealTelemetry, setIsUsingRealTelemetry] = useState(false);
+
+  useEffect(() => {
+    if (initialData && initialData.length > 0) {
+      setChartData(initialData);
+      return;
+    }
+
+    // Attempt to load authentic session scores from storage/backend
+    if (typeof window !== "undefined") {
+      try {
+        const rawSaved = localStorage.getItem("fitscore_saved_sessions");
+        if (rawSaved) {
+          const list = JSON.parse(rawSaved);
+          if (Array.isArray(list) && list.length >= 2) {
+            // Sort chronologically
+            const sorted = [...list].sort((a: any, b: any) => (a.timestamp || 0) - (b.timestamp || 0));
+            const points: DataPoint[] = sorted.slice(-7).map((s: any, idx: number) => {
+              const d = s.timestamp ? new Date(s.timestamp) : new Date();
+              const dayStr = `Day ${idx + 1}`;
+              const repsCount = Array.isArray(s.reps) ? s.reps.length : (s.totalReps || 20);
+              const scoreVal = Math.round(s.overallScore || 85);
+              return { date: dayStr, score: scoreVal, reps: repsCount };
+            });
+
+            if (points.length >= 2) {
+              setChartData(points);
+              setIsUsingRealTelemetry(true);
+            }
+          }
+        }
+      } catch (e) {
+        console.warn("TrendChart telemetry parse note:", e);
+      }
+    }
+  }, [initialData]);
 
   const maxScore = 100;
   const minScore = 50;
@@ -33,6 +69,8 @@ export const TrendChart: React.FC<TrendChartProps> = ({ data = defaultData }) =>
   const height = 220;
   const paddingX = 40;
   const paddingY = 30;
+
+  const data = chartData.length > 1 ? chartData : defaultData;
 
   const getX = (index: number) =>
     paddingX + (index / (data.length - 1)) * (width - paddingX * 2);
@@ -49,19 +87,30 @@ export const TrendChart: React.FC<TrendChartProps> = ({ data = defaultData }) =>
     data.length - 1
   )},${height - paddingY}`;
 
+  const avgScore = Math.round(
+    data.reduce((acc, d) => acc + d.score, 0) / (data.length || 1)
+  );
+
   return (
     <Card hoverEffect className="w-full">
       <div className="flex items-center justify-between mb-4">
         <div>
-          <h3 className="text-sm font-bold text-white">FitScore Trajectory (7-Day)</h3>
-          <p className="text-xs text-slate-400">Biomechanics precision score progression</p>
+          <div className="flex items-center gap-2">
+            <h3 className="text-sm font-bold text-white">Movement Quality Trajectory</h3>
+            {isUsingRealTelemetry && (
+              <span className="text-[10px] font-mono px-2 py-0.5 rounded bg-emerald-500/10 text-emerald-300 border border-emerald-500/20 font-bold">
+                LIVE TELEMETRY
+              </span>
+            )}
+          </div>
+          <p className="text-xs text-slate-400">Biomechanics precision score progression over time</p>
         </div>
         <div className="flex items-center gap-3 text-xs">
           <span className="flex items-center gap-1.5 text-slate-300">
             <span className="w-2.5 h-2.5 rounded-full bg-cyan-400" /> FitScore
           </span>
           <span className="text-xs font-mono font-bold text-cyan-400 bg-cyan-500/10 px-2 py-0.5 rounded border border-cyan-500/20">
-            Avg: 81.8
+            Avg: {avgScore}
           </span>
         </div>
       </div>
